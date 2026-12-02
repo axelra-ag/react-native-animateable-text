@@ -268,6 +268,14 @@ NSInteger assignStaggerIndices(NSArray<JBTextTransitionOp *> *ops)
 
 } // namespace
 
+const JBTextLayoutSummary JBTextLayoutSummaryEmpty = {0, NO, 1};
+
+// Scales are ratios of font sizes (Android: whole pixels), so anything this close to 1 is 1.
+static BOOL JBIsUnscaled(CGFloat scale)
+{
+  return fabs(scale - 1) < 0.001;
+}
+
 @implementation JBTextTransitionPlan
 
 - (instancetype)initWithOps:(NSArray<JBTextTransitionOp *> *)ops direction:(NSInteger)direction
@@ -306,6 +314,67 @@ NSInteger assignStaggerIndices(NSArray<JBTextTransitionOp *> *ops)
   if ([value isEqualToString:@"numbers"]) return JBTextTransitionScopeNumbers;
   if ([value isEqualToString:@"changed"]) return JBTextTransitionScopeChanged;
   return JBTextTransitionScopeAll;
+}
+
++ (BOOL)changeAnimatesWithMode:(JBTextTransitionMode)mode
+                           key:(NSString *)key
+               keyAtLastChange:(NSString *)keyAtLastChange
+{
+  return mode != JBTextTransitionModeNone && (key == nil || ![key isEqualToString:keyAtLastChange]);
+}
+
++ (JBTextChangeDecision)decisionForChangeThatAnimates:(BOOL)animates
+                                            isRunning:(BOOL)isRunning
+                                     isWaitingToStart:(BOOL)isWaitingToStart
+                                        hasHeldChange:(BOOL)hasHeldChange
+                                            isTooSoon:(BOOL)isTooSoon
+{
+  if (!isRunning) return animates ? JBTextChangeDecisionStart : JBTextChangeDecisionInstant;
+  // A held change is an allowed one: whatever follows joins it, and it starts once (to the
+  // latest text) when the running transition has landed.
+  if (hasHeldChange) return JBTextChangeDecisionHold;
+  // Nothing has moved yet: re-aim, keep the start (allowed or not).
+  if (isWaitingToStart) return JBTextChangeDecisionJoin;
+  // Not allowed to animate: re-aim the running transition, keep its end. Never held, so a
+  // running transition is never chained into a new one.
+  if (!animates) return JBTextChangeDecisionLand;
+  return isTooSoon ? JBTextChangeDecisionHold : JBTextChangeDecisionStart;
+}
+
++ (BOOL)needsWholeTextForMode:(JBTextTransitionMode)mode
+                         unit:(JBTextTransitionUnit)unit
+                     isReveal:(BOOL)isReveal
+         adjustsFontSizeToFit:(BOOL)adjustsFontSizeToFit
+                    oldLayout:(JBTextLayoutSummary)oldLayout
+                    newLayout:(JBTextLayoutSummary)newLayout
+{
+  // Where the ellipsis (or the clip) falls depends on the whole text: segments of a truncated
+  // layout don't line up with the other text's.
+  if (oldLayout.truncated || newLayout.truncated) return YES;
+  // A scaled text is drawn at another size than the other one; only unscaled texts (both at
+  // the requested size) animate per segment. iOS's scale is continuous, so "same scale" would
+  // practically never match there; scale 1 means the same on both platforms.
+  if (adjustsFontSizeToFit && (!JBIsUnscaled(oldLayout.scale) || !JBIsUnscaled(newLayout.scale))) return YES;
+  // Numeric slots are aligned on one line.
+  return !isReveal && [self isNumericMode:mode] && unit != JBTextTransitionUnitWhole &&
+      (oldLayout.lineCount > 1 || newLayout.lineCount > 1);
+}
+
++ (NSString *)nameOfDecision:(JBTextChangeDecision)decision
+{
+  switch (decision) {
+    case JBTextChangeDecisionInstant:
+      return @"instant";
+    case JBTextChangeDecisionStart:
+      return @"start";
+    case JBTextChangeDecisionHold:
+      return @"hold";
+    case JBTextChangeDecisionJoin:
+      return @"join";
+    case JBTextChangeDecisionLand:
+      return @"land";
+  }
+  return @"?";
 }
 
 + (instancetype)planFromText:(NSString *)oldText

@@ -111,10 +111,17 @@ own. Arabic stays joined because we crop an already-shaped line.
 
 ### Fallbacks (cross-fade the whole text instead)
 
-- Truncation (`numberOfLines`) changes where `…` falls.
-- `adjustsFontSizeToFit` changes the scale between old and new.
-- Old/new have different line counts in `numeric` mode.
-- More than N segments animating at once (cap, to be tuned).
+Decided per change from RN's own layout of the old and the new text (pure function
+`needsWholeTextForMode:` / `TextTransitionFallback.wholeText`, fixtures
+`fixtures/text-fallbacks.tsv`; see "Fallbacks only when RN truncates or scales" below):
+
+- The old or the new text is **truncated** (`numberOfLines`: an ellipsis, lines clipped with
+  `ellipsizeMode: 'clip'`, or a line cut off at the edge). Setting `numberOfLines` alone doesn't
+  fall back: text that fits animates per segment.
+- `adjustsFontSizeToFit` **scaled** the old or the new text (scale ≠ 1). Unscaled text animates
+  per segment.
+- `numeric` / `roll` (unit not `whole`) with the old or the new text over more than one line
+  (changes only; multi-line text reveals per segment).
 
 ### Edge rules
 
@@ -298,7 +305,8 @@ spring; blur via `RenderEffect` (API 31+). The static text is the new layout dra
 animated segments clipped out.
 
 **Fallbacks.** Whole-text cross-fade when `numberOfLines` is set, `adjustsFontSizeToFit` is on,
-or `numeric` spans more than one line. No transition with Reduce Motion (iOS) / animator scale
+or `numeric` spans more than one line (since narrowed to text RN actually truncates or scales:
+see "Fallbacks only when RN truncates or scales"). No transition with Reduce Motion (iOS) / animator scale
 0 (Android), before API 29, on a software canvas, or when the view isn't in a window. A change
 mid-transition snaps the current one to its end and starts from there.
 
@@ -470,15 +478,17 @@ detected on both; frame sheets of auto scrub on iOS (clean separate waves, label
   0.25 × line height from below, fades in, light blur), staggered in logical order from the
   first segment, after `delay`. The plan is `revealPlanForText:` / `TextTransitionPlan.reveal`:
   the plan from empty text (every segment inserted, numeric/LCS/whole agree), checked by the
-  `reveal:<type>[:unit]` fixture rows (old text `∅`). `numberOfLines` / `adjustsFontSizeToFit`
-  fall back to a whole-text fade-in; multi-line text reveals per segment.
+  `reveal:<type>[:unit]` fixture rows (old text `∅`). Truncated (`numberOfLines`) or scaled
+  (`adjustsFontSizeToFit`) text falls back to a whole-text fade-in; multi-line text reveals per
+  segment.
 - **Where it starts:** iOS mounts (`finalizeUpdates`) before the view is in a window, so the
   reveal is pending (RN's text view hidden) until `didMoveToWindow`. Android starts it on the
   first draw. Either way it plays when the text first appears on screen.
-- **Changes during a reveal** retarget like any change (waiting segments keep their schedule and
-  hand it to their replacements; nothing snaps). With `contentTransition` `'none'`, a change
-  during a reveal carries on with the reveal's look (no delay). The reveal never holds changes
-  back (no roll throttle).
+- **Changes during a reveal**: allowed ones retarget like any change (waiting segments keep their
+  schedule and hand it to their replacements; nothing snaps). Ones that may not animate
+  (`transitionKey` unchanged, or `contentTransition` `'none'`) land it: the reveal's look, no
+  delay, and it still ends when it would have (see "transitionKey: land and stop"). The reveal
+  never holds changes back (no roll throttle).
 - **Delay:** a change during the delay doesn't cut it short: no segment arrives before the
   reveal's delay is over (`_arrivalsNotBefore` / `arrivalsNotBeforeMs` in the animators). Found
   in a recording: an update at 100 ms with a 300 ms delay first started the reveal at ~150 ms.
@@ -508,8 +518,9 @@ dependency array).
   returned together from the same `useAnimatedProps`. Native compares the key at change time,
   so it doesn't matter which path the text took.
 - **From rest** a change that doesn't animate swaps instantly: no layers/nodes, no roll throttle
-  hold. **While a transition is still running**, such a change retargets it as any change does
-  (never snaps); it doesn't stop the running animation.
+  hold. **While a transition is still running**, such a change *lands* it: re-aims it at the new
+  text and keeps its end (see "transitionKey: land and stop" below; this used to retarget like
+  an allowed change, which chained one roll into the next for as long as changes kept coming).
 - **Encoding:** the raw prop value is normalised natively (C++ `TransitionKey.h` from the
   `RawValue`/`folly::dynamic`; Android `TransitionKey.kt` from `Dynamic`), so it works from
   `useAnimatedProps` on the UI thread too. JS passes the value through unchanged. Canonical
@@ -520,9 +531,10 @@ dependency array).
   and `true` are different keys. On Android, if RN sends diffed props from C++
   (`getDiffProps`), Java sees C++'s canonical string; it re-encodes it as a string, which is
   still equal for equal keys.
-- **Where:** the decision is one line in each view (iOS `textMayHaveChanged`, Android
-  `prepareForTextChange` / `onTextApplied`), not in the plan files; covered by the example's
-  "transitionKey: hide / show" card and recordings, not by plan fixtures.
+- **Where:** whether a change may animate and what it does are pure functions in the plan files
+  (`changeAnimatesWithMode:` + `decisionForChangeThatAnimates:` / `TextChangeDecision`), checked by
+  `fixtures/text-change-decisions.tsv`; the views act on the decision (iOS `textMayHaveChanged`,
+  Android `prepareForTextChange` + `onDraw`).
 - Native prop: `transitionKey` (also in `validAttributes` and Reanimated's
   `addWhitelistedNativeProps`).
 
@@ -602,7 +614,8 @@ node scripts/parity.mjs --platform ios --device <simulator udid> --selftest
   look.
 - **`transitionKey`**: a change that doesn't animate ignores the delay. From rest it is instant
   (unchanged). If the running transition is still in its delay it joins it (keeps the start, so
-  nothing snaps and the newest text is what lands); otherwise it retargets at once.
+  nothing snaps and the newest text is what lands); otherwise it lands it (re-aims, keeps its
+  end; see "transitionKey: land and stop").
 - **Roll throttle**: a change while the transition is still in its delay is never held (nothing
   has moved yet; it re-aims instead). The automatic wait (stagger spread + 0.65 × duration) and
   an explicit `minInterval` count from the transition's start, i.e. after its delay.
@@ -664,6 +677,384 @@ screen.
   `987.65 → 15,374.30`) keeps its old text at its old screen x during the delay, so the wider
   neighbour's new digits draw over it until it leaves. Malaa isn't affected (value changes
   there don't animate; hide makes the integer narrower; on show the decimals have no old text).
+
+## `transitionKey`: land and stop — done
+
+Found in Malaa: chart/slider numbers use `transitionKey={isHidden}`, so only hide/show should
+animate. Hide/show (or the reveal), then drag the chart while that roll still plays: every chart
+value kept rolling for the whole drag. Cause: a change whose key didn't change still *retargeted*
+the running roll like an allowed change. With roll's automatic `minInterval` it was held, and when
+the wait was up the held change started a **new** full transition; the next value (~16 ms later)
+was held again, and so on: one animation chained into new ones while updates kept coming. The
+"reveal + contentTransition `none`" path chained the same way (Android also started a new
+transition when the running one had finished between `prepareForTextChange` and the draw).
+
+### Rule
+
+A change that may not animate (`transitionKey` set and unchanged, or contentTransition `'none'`)
+never **starts** a transition, directly or later through a held change. What a change does is one
+pure function on both platforms (`decisionForChangeThatAnimates:` / `TextChangeDecision.decide`,
+fixtures `fixtures/text-change-decisions.tsv`, 40 rows):
+
+| | nothing running | in its delay | running, a change held | running | running, within `minInterval` |
+|---|---|---|---|---|---|
+| may animate (no key / key changed) | `start` | `join` | `hold` | `start` | `hold` |
+| may not animate | `instant` | `join` | `hold` | `land` | `land` |
+
+- `start` (as before): contentTransition with its own clock (stagger wave, delay), retargeting a
+  running transition. `join` (as before): the transition still in its delay is re-aimed, keeping
+  its start; a change that may not animate joins with the running transition's settings (e.g. the
+  reveal's) and is also clamped to its end (below). `hold` (as before): roll throttle.
+- **A held change is an allowed one.** Changes that may not animate and arrive while it is held
+  become part of it: the segments keep showing the old text, and the held transition runs once,
+  to the latest text, when the wait is up (its normal length). Nothing else starts.
+- `land`: re-aim the running transition (a change or the reveal) at the newest text and **keep its
+  end**. The animators (`transitionFrom:… lands:YES` / `TransitionOptions.lands`):
+  - use the running transition's settings and direction (a reveal keeps the reveal's look; the
+    plan's own direction is ignored), with scope `changed` (only positions whose text changed are
+    replaced) and no stagger, delay or minimum interval; `_transitionStart` / `transitionStartMs`,
+    the stagger spread and the throttle clock (`_nextTransitionTime` / `nextRetargetMs`) are left
+    alone;
+  - don't hurry leaving segments (they keep their schedule: the original wave lands as planned);
+  - **replace the glyph, not the motion**: each changed position's new glyph takes over the
+    timeline of the segment it replaces, whatever its opacity: still waiting for its stagger turn
+    → keeps that schedule; arriving → carries on with the same rise (same start, duration, look);
+    landed, or less than 50 ms from landing → at rest at once (as after the transition); a kept
+    segment sliding → from where it is, landing when it would have. The old segment's leaving
+    partner keeps its schedule (or leaves when its replacement arrives, as before);
+  - new positions (the text got longer) arrive at once, removed positions leave at once, kept
+    positions that move (width change) slide, all from where they are now;
+  - finally **clamp** every timeline to the running transition's end (`_endTime` / `endMs`, the
+    scheduled finish): a segment still waiting keeps its start and settles/leaves faster, one in
+    motion re-aims from its current look over the time left, and with less than 50 ms
+    (`kMinLandWindow` / `MIN_LAND_WINDOW_MS`, 3 frames) left it is shown at rest at once (a
+    leave is removed). So the end never moves later: an animation never lasts longer than the
+    one that was triggered, however many changes arrive during it.
+- Once it has landed RN's text is shown again and later changes swap instantly (`instant`).
+- Never stale, never a snap: segments always show the newest text (RN's hidden text view has it
+  too), and at the end everything is at rest on it. The only "instant" changes mid-wave are
+  glyph swaps in slots that had already landed, the same thing a change does after the end.
+- Reveal + contentTransition `'none'`: changes during the reveal land it (keep the reveal's look
+  and end), then swap instantly. Changes during the reveal's delay join it, as before.
+- Allowed changes are unchanged (including hold / `minInterval`). With no key and a roll, a chart
+  scrub still rolls in throttled waves.
+
+### Example
+
+`only=burst` ("transitionKey: burst during a roll"), Malaa's money config: A
+`useAnimatedProps({ text, transitionKey: hidden })` with a burst of value changes every frame for
+2 s (UI-thread frame callback, deterministic values); C the same without the burst (control: when
+the roll lands); B no key + burst (rolls and throttles); D reveal with contentTransition `'none'`
++ burst. Buttons Hide / Show + burst / Reveal + burst / Burst only; `autorun=1` cycles hide (1.2 s),
+show + burst (3.2 s), reveal + burst (3.2 s).
+
+### Verification
+
+- Fixtures: plan 53/53, decisions 40/40, keys 28/28 on iOS (macOS build) and Android (JVM).
+- Recordings (Android, Pixel 10 Pro XL emulator, `only=burst&autorun=1`, per-frame ink bounds
+  and faint-column counts of each row; `scratchpad` tools, not in the repo): show + burst, A and
+  the control C start moving on the same frame (5.894 s) and are at rest on the same frame
+  (6.234 s); reveal + burst, both 1.498 → 1.871 s. During the rest of each 2 s burst (≈ 75 frames)
+  A has 0 frames off its rest band (every change instant). B keeps rolling in ~300 ms waves; D
+  lands with the reveal, then swaps instantly. Chart auto-scrub (roll, no key) still rolls in
+  separate throttled waves.
+- Parity (Android): 27/27 identical, self-test 27/27 detected.
+- Stress card, 30 s, Android, 3 alternating runs: PSS flat for blur (327→327, 341→333, 365→339 MB)
+  and none (324→327, 336→333, 339→334 MB). `roll` (no key, so the unchanged allowed-change path)
+  grows: 328→357 and 337→361 MB in 30 s, 339→409 MB in 90 s, all native heap; a forced GC doesn't
+  return it, leaving the screen does. **HEAD (before this change) grows the same** (302→372 MB in
+  90 s), so it predates land-and-stop; open item, not investigated yet. Frame times followed
+  machine load (load average 14–43), not the mode.
+- Not verified on iOS devices: the simulator was held by another session, so the iOS build was
+  only compiled (`expo run:ios` succeeded) and the plan/decision fixtures run on macOS. Still to
+  do on iOS: burst recordings, parity ×3 + self-test, stress memory.
+- Root `tsc` clean; example 12 errors (the known ones, none new).
+
+## Empty old text (`'' → text`) on Android — done
+
+Found in Malaa: a hide toggle without `transitionKey`. The decimals node shows `''` while hidden
+and `.89` when shown (`contentTransition={{ type: 'roll', duration: 300, stagger: ~13.6, delay: 123 }}`,
+next to an integer node). iOS rolls `.89` in as part of the integer's wave; Android showed it at
+once, before the integer moved.
+
+- **Cause:** Android's `prepareForTextChange` captures the old text before RN replaces it, and
+  bailed (`cancelTransition()`, instant swap) when the view had no width or no `Layout`. A view
+  showing `''` has width 0, so `'' → text` never animated. (`text → ''` was fine: the old text
+  has a width; the view only loses it afterwards.)
+- **Fix (Android only):** an empty old text has nothing to capture. `prepareForTextChange` now
+  records it as an empty `OldText` (no node, no rects) whatever the view's width or `Layout`,
+  and the change goes through the normal decision/plan path: every segment inserted (the same
+  plan as iOS; fixture rows `roll ∅ → .89`, `.89 → ∅`, scopes `numbers`/`changed`), drawn from
+  the new `Layout` on the first draw after RN applied it, with `delay` and `stagger`. Non-empty
+  old text with no width/`Layout` still swaps instantly, as before.
+- **iOS:** no change needed. Snapshots come from RN's text storage and the committed layout
+  metrics, which work with a zero-width frame on either side; the layer doesn't clip.
+- No API or native prop change. Example card `only=empty&autorun=1` (`EmptyTextDemo`): integer +
+  decimals, no key, decimals `'' ↔ .89` with `delay` = the integer's positions × step (200 ms),
+  props and `useAnimatedProps` rows; toggles every 1.5 s.
+- Verified: fixtures (iOS plan 59/59, decisions 40/40, keys 28/28; Android JVM suites pass); iOS
+  recording of `only=empty&autorun=1`: `.89` starts rolling in +202–217 ms after the integer
+  (delay 200 ms; 16.7 ms frames) and rolls out ~+170–200 ms after it; iOS parity 27/27, self-test
+  27/27. **Not yet verified on the Android emulator** (held by another session): recording,
+  parity, stress memory. The Android app is built with the fix.
+
+## Blur group bounds clipped leaving glyphs on Android — done
+
+Found while verifying the empty-text fix: on Android, `.89 → ''` (roll) cut the leaving `9` with a
+hard vertical edge; the `8` next to it was whole.
+
+- **Cause:** blurred segments are drawn through one `RenderNode` per blur level that carries the
+  `RenderEffect`, and an effect only renders inside its node's bounds. Those bounds were the
+  view's *current* size plus `3 × maxBlur + height`. Leaving segments keep their old x (fixed-x
+  rule), so after a change that shrinks the view by more than about a line height + blur
+  (`→ ''` is the worst case: width 0), whatever was farther right was cut as soon as it entered
+  a blur level, and roll's leave blurs in as it fades. Pre-existing, not caused by the
+  `'' → text` fix.
+- **Fix (Android only):** each level node is positioned at the union of where its segments are
+  drawn this frame (node bounds after translation, including `fixedTranslateX` and the vertical
+  drift, and scale about the pivot), plus `3 × maxBlur`. No per-frame allocation (one reused
+  `RectF`); still one `RenderEffect` per level. Usually tighter than before (the old bounds
+  always spanned the view plus a line height on every side). Other clipping checked: segment
+  nodes carry their own padded bounds and move with their translation, the old-text node and
+  the view don't clip (`clipToBounds = false`; RN's `ReactViewGroup` sets `clipChildren = false`;
+  `onDraw` skips `ReactTextView`'s overflow clip while a transition draws).
+- **iOS:** no change needed. Blur is pre-rendered into each segment's own image (canvas padded
+  for blur), the container layer has `masksToBounds = NO` and the paragraph view doesn't clip
+  (`overflow` visible), so nothing depends on the view's current width.
+- No API or native prop change.
+- Verified (Pixel 10 Pro XL emulator under heavy host load, load average 27–58): `.89 → ''`
+  (both rows of `only=empty`), `1,234.55 → *****` (`only=key`) and chart auto-scrub with width
+  growth/shrink (`blur` and `roll`) show no hard clip edge on any leaving or arriving glyph; iOS
+  same scenarios, no clip. Parity 27/27 + self-test 27/27 on both platforms. Fixtures pass.
+- Stress memory (Android, 30 s, 3 alternating runs): flat for blur (PSS 324→316, 318→318,
+  319→320 MB; native 165→165, 164→166, 165→167) and none (315→313, 318→314, 320→316; native
+  163→161, 164→162, 165→162).
+- **Roll still grows** (native, linear): 165→184 MB native in 30 s; 189→220 MB native,
+  351→377 MB PSS in 90 s (peak 219/384). **Cause found:** `Segment.partner` is never cleared.
+  An arriving segment points to the segment it replaced, which points to the one *it* replaced,
+  and so on, so while changes keep arriving (the transition never ends) every generation's
+  `RenderNode` (and the old-text node its display list draws) stays reachable. Roll with scope
+  `all` replaces every segment on every change, so it grows fastest. Experiment: clearing
+  `partner` in `leave()` (it is only read on arriving segments) → 90 s roll 138→147 MB native
+  (143→147 after the first 10 s), PSS 288→296 (peak 304), at a similar frame count. Not applied
+  here (separate change). iOS doesn't have it: `JBTextSegment.partner` is `weak`, which is the
+  equivalent of the fix. **Fixed:** see "Roll memory growth and lost glyphs on shrinking text" below.
+- Seen in both builds (with and without this fix), not a clip: on the key card's
+  "key-then-text hide" step, row 3 (`SAR 1,234.55 → *****`) loses the `55` and the middle
+  digits before the left ones leave. Whole glyphs disappear, with no edge. **Cause and fix:** the
+  leaving cap, see the next section.
+
+## Roll memory growth and lost glyphs on shrinking text — done
+
+### Android: replaced generations stayed reachable (`partner`)
+
+- **Cause** (found in the previous section): `Segment.partner` (an arriving segment → the leaving
+  segment it replaces) was a strong reference that was never cleared. Each leaving segment had
+  been an arriving one and still pointed to *its* partner, and so on, so while changes kept
+  coming (the transition never ends) every generation's `RenderNode`, and the old-text node its
+  display list draws, stayed reachable. Roll with scope `all` replaces every segment on every
+  change, so it grew fastest.
+- **Fix (Android only; iOS's `partner` is `weak`, and now also cleared in `leave:`):**
+  - `leave()` clears `partner` (only arriving segments read it).
+  - `releaseStalePartners()` drops a current segment's partner once that partner is no longer in
+    `leaving` (ended, invisible, hurried out, fitted out by a landing change, or cut by the cap),
+    i.e. exactly when iOS's weak reference would become nil. Runs at the end of `retarget` and
+    when `draw` prunes finished leaves.
+  - A blur-level group node with no segments in a frame discards its display list (it would
+    otherwise keep last frame's segments alive through its recording).
+  - When a transition ends (the frame where RN's text is drawn again), `Transition.release()`
+    discards every segment and group node's display list, so their native memory and the
+    old-text node go now, not at the next GC. Only from `onDraw`, where the new recording no
+    longer references them (never from `cancelTransition`, whose old recording may still be
+    on screen).
+  - Other references checked: `OldText.node` is only reached through segment display lists;
+    `heldChange` never holds a captured node (retargets use `node = null`); `pendingChange` is
+    consumed on the next draw and cleared on detach; `blurEffects` is keyed by radius (bounded).
+  - Behaviour unchanged: `partner` is still read (takeover, land, delay join) while it is on
+    screen, and a partner that has gone could not be affected by `leaveAt` anyway.
+- **Measured** (Pixel 10 Pro XL emulator, host load average 24–42): stress card, roll, 90 s:
+  native PSS 144 → 146 MB (alloc 147 → 152), total PSS 290 → 294 MB, samples every ~8 s rise by
+  < 1 MB per 10 s (before: native 189 → 220, PSS 351 → 377 MB). 30 s, 3 alternating runs
+  (native PSS start → end, total PSS): blur 147→150, 153→156, 158→161 (302, 313, 322 MB); none
+  148→148, 154→154, 160→160; roll 154→152, 160→158, 162→163. Blur 90 s: 161 → 161 MB native,
+  326 → 328 MB PSS (flat after the first sample). Frame p50 (gfxinfo): none 77–85 ms, roll
+  150 ms, blur 300 ms, following the host load. The idle baseline creeps ~1–2 MB per screen
+  cycle in every mode (`none` too), so it isn't the animator.
+
+### Both platforms: the leaving cap cut whole glyphs of a text that gets shorter
+
+- **Symptom:** key card row 3, `SAR 1,234.55 → *****` (roll, scope `all`, stagger 40): the `55`
+  vanished at once, before `SAR` had started to leave. Happens on every hide of that row (plain
+  hide too, not only "key, then text"); it is not the overlap rule, the hurry or `transitionKey`.
+- **Cause:** the leaving pile is capped at `max(8, 2 × current segments)`, i.e. from the *new*
+  text: `*****` → 10, but this change alone sends 12 segments out. Leaves that wait for their
+  stagger turn are fully opaque, so "drop the most faded first" was a tie and dropped two opaque
+  glyphs: Android the last two (`55`, stable sort, removed from the end), iOS (same cap) whichever
+  `sortUsingComparator:` put first (unstable; expected `SA`).
+- **Fix (both platforms, same rule):** the cap is `max(8, 2 × max(current segments, segments this
+  change sends out))` (`_leftByThisChange` / `leftByThisChange`, counted in `leave`). Still
+  bounded by the text length. Ties drop the oldest: iOS sorts with `NSSortStable` ascending and
+  drops from the front; Android `sortBy` ascending and drops from the front (was descending,
+  from the back, i.e. the newest).
+- No API or native prop change. No plan change (the cap lives in the animators), so no fixture
+  row; covered by the key card (row 3 hide) and the stress cards.
+- Verified on Android: before (old build) `SAR 1,234.` with the `55` gone in the first frames;
+  after, hide / show / key-then-text hide keep every glyph until its turn
+  (`4.55`, `.55` still there while the stars arrive). Chart auto-scrub (roll), the burst card
+  (keyed row lands, then instant) and the empty card (`'' ↔ .89`) unchanged. Android parity
+  27/27, self-test 27/27; fixtures pass on both platforms.
+- **iOS: compiled only** (`xcodebuild` for the generic simulator succeeded); not run on a
+  simulator (it was in use by another session). Still to do on iOS: key card row 3 hide
+  recording (expect `SA` no longer dropped at once), parity + self-test.
+
+## Fallbacks only when RN truncates or scales — done
+
+**Why.** Malaa's chart Y-axis labels (`183.2K` in a ~37 dp column) used `numberOfLines={1}
+adjustsFontSizeToFit`; either prop sent every change to the whole-text fade. Without them the
+label wraps on a Samsung S23 (`K` on line 2) and numeric's line-count rule fades it again, so
+the labels didn't roll on Android while iOS rolled them.
+
+**Rule (both platforms).** A change cross-fades the whole text only when RN's layout of the old
+or the new text shows it must:
+
+1. truncated (old or new) → whole;
+2. `adjustsFontSizeToFit` and a scale ≠ 1 (old or new; |scale − 1| < 0.001 counts as 1) → whole;
+3. `numeric` / `roll`, unit not `whole`, a change (not the reveal), old or new over more than one
+   line → whole (unchanged);
+4. otherwise per segment (stagger, delay, scope, throttle as usual).
+
+`numberOfLines` is not an input: `numberOfLines={1}` + a label that fits = one line, not
+truncated = roll. The reveal uses the same function with old text `∅`.
+
+**Scale: "unscaled" rather than "same scale".** Considered: per segment when both texts have
+the same scale. iOS's scale is continuous (RN's `scaleFontSizeToFitSize:` binary search), so two
+different texts practically never share one, while Android's is in whole pixels and often would:
+the platforms would behave differently. Scale 1 on both sides means the same thing everywhere.
+
+**Detection (never our own layout).**
+
+- iOS (`snapshotOf:`, the text storage RN draws with, after `processTruncatedAttributedText:`):
+  truncated = glyphs outside `glyphRangeForTextContainer:` (lines past `maximumNumberOfLines`
+  with `clip`, or later paragraphs), or a line with `truncatedGlyphRangeInLineFragmentForGlyphAtIndex:`
+  (the ellipsis), or a line's used rect wider than the container (`NSLineBreakByClipping`).
+  Scale = largest font point size in the text storage (RN scaled it in
+  `_textStorageAndLayoutManagerWithAttributesString:`) / largest in the attributed string
+  (requested), only with `adjustsFontSizeToFit`. `JBTextSnapshot.truncated` / `fontScale`.
+- Android: truncated = `lineCount > maxLines` (TextView's `maxLines` = RN's `numberOfLines`), an
+  ellipsis on a line (`getEllipsisCount`), a line wider than the layout, or the last line ending
+  before the text does (lines left out). Old text: from the old `Layout` in
+  `prepareForTextChange` (before RN replaces it); new: the `Layout` in `onDraw`. Scale = largest
+  `AbsoluteSizeSpan` size in the layout's text / the one RN requested: `setSpanned` (overridden)
+  records it from the fresh, unscaled `Spannable` RN builds for every state update (the old
+  text's from the update before). RN fits the font size in `ReactTextView.onDraw`, *after* our
+  `onDraw` read the new `Layout`, so with `adjustsFontSizeToFit` and a change (or reveal, or held
+  change) to decide, `fitFontSizeLikeRN()` lets RN's `onDraw` run first into a throwaway
+  `RenderNode` recording. (Before this the whole-text fade drew the unscaled new layout and
+  snapped to the scaled one at the end.) `maxLineCount` (read from props) is gone.
+
+**API / native props.** Unchanged.
+
+**Tests.** `fixtures/text-fallbacks.tsv` (41 rows: kind, type[:unit], adjustsFontSizeToFit,
+old/new layout as `<lines>[t][@scale]`, expected), run by `tests/ios/TextFallbackTests.mm` and
+`TextFallbackTest.kt` from `scripts/test-transition-plan.sh`.
+
+**Example.** `only=axis&autorun=1`: three 37 dp columns at 12 pt (`183.2K` doesn't fit, `91.6K`
+does), Malaa's roll, period change every 1.6 s. No `numberOfLines` (wide labels wrap: fade),
+`numberOfLines={1}` (fitting labels roll, `…` ones fade), `+ adjustsFontSizeToFit` (unscaled
+roll, scaled fade). Multi-line card description updated: between two texts that fit
+(`Arabic → Short line.`) it now runs per segment.
+
+**Not verified.** The S23 itself. If its wrap comes from the label really being wider than the
+column, `numberOfLines={1}` truncates it (ellipsis) and it still fades, by design; it only rolls
+where the label fits.
+
+## Leaving segments stay put when an ancestor moves — done (0.19.4)
+
+Found in Malaa (iOS simulator): a right-anchored RTL pill `[‎₸ 41,735][.96][%29.69]`
+(`flexDirection: 'row-reverse'`, `alignSelf: 'flex-start'` in an RTL column). Hide: integer →
+`*****` (transitionKey change, roll, `delay: 40`), decimals → `''`. The pill gets narrower, so its
+left edge (and the integer node) moves right ~48 pt; the integer's frame *inside the pill* doesn't
+change. The view offset was computed from the frame in the parent (0), so during the delay and the
+leave the old `₸ 41,735` jumped right with the view and drew over `%29.69`. A view moving inside a
+static row (the big amount) was fine.
+
+### Rule
+
+"Leaving segments never move sideways" is now relative to an **anchor** that ignores scrolling:
+the view's origin in the nearest scroll container's *content*, or in the window / root view.
+
+- **iOS**: `[self convertPoint:CGPointZero toView:reference]`, `reference` = the nearest ancestor
+  `UIScrollView` (converting into a scroll view gives content coordinates whatever its
+  `contentOffset`), else the window. The view adopts `RCTMountingTransactionObserving`:
+  `mountingTransactionWillMount:` captures the anchor before the transaction applies any mutation
+  (ancestors' new frames included); `finalizeUpdates:` → `viewOffsetForChange` converts that old
+  anchor into the view's current coordinates. Fallback (view not observed before the transaction:
+  just inserted or re-parented, `didMoveToSuperview` clears the capture; or a different
+  reference): the frame-in-parent delta, as before.
+- **Android**: `measureAnchor()` sums `left`/`top` + `translationX`/`Y` up the parents, minus the
+  `scrollX`/`Y` of the ancestors in between, until the parent is a `ScrollView` /
+  `HorizontalScrollView` / `androidx.core.view.ScrollingView` (RN's scroll views, NestedScrollView,
+  RecyclerView) or not a `View` (root). No allocation (fields). Captured in `prepareForTextChange`
+  (a Fabric batch applies every state update before any layout update, so neither the view nor its
+  ancestors have moved yet), compared in `onDraw` (`moveForChange`); fallback as on iOS.
+- At a change, every segment on screen is shifted by the difference (old anchor − new anchor, in
+  view coordinates), so nothing jumps; kept segments then slide from there to their new place (from
+  their old position relative to the anchor); arriving segments arrive at their final x in the
+  view (unchanged). Holds (roll throttle) shift the same way. `overlapsOnScreen` compares rects
+  that are all in the view's current coordinates after that shift, i.e. the same reference.
+- **Following during the transition** (decided: yes, it's cheap and bounded): while a transition
+  runs, leaving segments (incl. ones waiting to leave: delay, stagger, holds, land-and-stop) are
+  shifted every frame by how far the anchor moved (`shiftLeavingBy:` / `shiftLeaving`, O(leaving
+  segments), only when it moved). iOS: on `mountingTransactionWillMount:` / `DidMount:` and in a
+  main run loop observer (`kCFRunLoopBeforeWaiting | kCFRunLoopExit`, order 1999999, i.e. right
+  before Core Animation's commit at 2000000, after RN mounts, Reanimated and UIKit updates of that
+  frame), added when a transition starts and removed when it finishes or is cancelled. Android: in
+  `onDraw` (the view redraws every frame while running). So ancestor layout animations
+  (Reanimated `LinearTransition`), ancestor transforms and late ancestor updates are followed too.
+  Kept and arriving segments move with the view (their slide start is fixed when the change is
+  applied; an ancestor that keeps moving afterwards moves them with it).
+- **Scrolling is not movement**: the anchor is in the scroll container's content, so a scroll
+  during a transition moves every segment with the content (they're drawn in the view).
+- Not pure / no fixtures: the delta is a subtraction, and the platform parts (convertPoint vs a
+  parent-chain walk, when the anchor is captured) can't be shared. Covered by the example and
+  recordings.
+- Cost at rest (iOS): one superview walk + `convertPoint` per AnimateableText per mount
+  transaction of its surface (`willMount`); nothing else until a transition runs. Android: one
+  parent walk per change; per frame only while running.
+
+### Example
+
+`only=pill&autorun=1` (`PillDemo`): the Malaa pill (props, `transitionKey={isHidden}`, integer
+`{ type: 'roll', stagger: 40, duration: 300, delay: 40 }`, decimals the same with `delay: 0`),
+three rows: plain; inside a 72 pt ScrollView that scrolls 36 pt (animated) 60 ms after each toggle,
+i.e. during the transition; pill with Reanimated `LinearTransition.duration(300)`. Toggles every
+1.6 s.
+
+### Verification
+
+The host ran at load averages 130–660 throughout (other sessions and simulators).
+
+- Fixtures unchanged: iOS plan 59/59, decisions 40/40, fallbacks 41/41, keys 28/28; Android JVM
+  suites pass. Root `tsc` clean; example 12 errors (the known ones).
+- Parity, `--dwell 15000`: iOS 27/27 identical (load ~590), self-test 27/27 detected; Android
+  27/27 identical (load ~550), self-test 27/27 detected (load ~190).
+- Stress card, one run each: iOS `footprint` roll 90 s 229 → 232 MB, none 30 s 206 → 206 MB
+  (load ~200–250); Android PSS roll 90 s 323 → 330 MB, none 30 s 329 → 333 MB (load ~200).
+- Android recordings ran at ~4.5 fps under that load: positions are checkable, motion isn't.
+
+- Recordings, iOS (`iPhone 18 Pro`, iOS 27.2) and Android (Pixel 10 Pro XL emulator): hide — the
+  old `₸ 41,735` stays at its screen x during the 40 ms delay and while it rolls out, the pill's
+  background shrinks under it, never over `%29.69`; row 2's glyphs scroll with the content; row 3
+  (LinearTransition) the old digits stay put while the pill animates. Show — old `*****` stays put
+  while the pill grows left; digits arrive at their final x.
+- Observed, not changed: (1) on show, the decimals node (delay 0) rolls `.96` in at its final x
+  while the integer's old `*****` (delay 40 ms + stagger) is still waiting there, so they overlap
+  for ~150 ms: the cross-node limitation above (each view's overlap rule only sees its own
+  segments); before this change the stars jumped left with the view instead. (2) Row 3: Reanimated's
+  `LinearTransition` animates the pill's frame while its children snap to their new layout, so the
+  plain `%29.69` Text itself jumps over the old digits for the first frames (not our glyphs).
+  (3) Android lays `.96` out as `96.` in the RTL row (RN's own text, both `<Text>` and ours).
+- Key card and chart auto-scrub behave as before on iOS (frame sheets).
 
 ## Housekeeping (separate small PRs)
 

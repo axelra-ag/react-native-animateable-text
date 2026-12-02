@@ -10,6 +10,7 @@
 package com.reactnativereanimatedtext
 
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Canvas
 import android.graphics.Path
 import android.graphics.RectF
@@ -19,8 +20,16 @@ import android.graphics.Shader
 import android.os.Build
 import android.provider.Settings
 import android.text.Layout
+import android.text.Spannable
+import android.text.Spanned
+import android.text.style.AbsoluteSizeSpan
+import android.view.View
+import android.view.ViewParent
 import android.view.animation.AnimationUtils
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import androidx.annotation.RequiresApi
+import androidx.core.view.ScrollingView
 import com.facebook.react.views.text.ReactTextView
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -46,6 +55,23 @@ private fun overlapsOnScreen(a: RectF, b: RectF): Boolean {
   return overlapX > 0.3f * min(a.width(), b.width()) && overlapY > 0.5f * min(a.height(), b.height())
 }
 
+/** Largest AbsoluteSizeSpan (ReactAbsoluteSizeSpan) size in [text], in px; 0: none. */
+private fun largestTextSize(text: CharSequence?): Float {
+  if (text !is Spanned) return 0f
+  var size = 0f
+  for (span in text.getSpans(0, text.length, AbsoluteSizeSpan::class.java)) {
+    size = max(size, if (span.dip) span.size * Resources.getSystem().displayMetrics.density else span.size.toFloat())
+  }
+  return size
+}
+
+/**
+ * Whether [parent] scrolls its content (RN's ScrollView / horizontal ScrollView, NestedScrollView,
+ * RecyclerView): positions are measured in its content, so scrolling never counts as movement.
+ */
+private fun isScrollContainer(parent: ViewParent): Boolean =
+    parent is ScrollView || parent is HorizontalScrollView || parent is ScrollingView
+
 private fun blurLevel(amount: Float): Int = (amount * (BLUR_LEVELS - 1)).roundToInt().coerceIn(0, BLUR_LEVELS - 1)
 
 private val blurEffects = HashMap<Int, RenderEffect>()
@@ -70,6 +96,12 @@ internal data class TransitionOptions(
     /** < 0: automatic (the transition has landed), 0: off, > 0: that long. */
     val minIntervalSeconds: Double = -1.0,
     val delaySeconds: Double = 0.0,
+    /**
+     * The change may not animate (transitionKey unchanged, or contentTransition 'none'): it
+     * re-aims the running transition and keeps its end (TextChangeDecision.LAND / JOIN), never
+     * starts one. These are the running transition's settings.
+     */
+    val lands: Boolean = false,
 )
 
 class JBAnimatedTextView(context: Context) : ReactTextView(context) {
@@ -82,8 +114,8 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
   /** < 0: automatic (the transition has landed), 0: off, > 0: that long. */
   var transitionMinIntervalSeconds = -1.0
   var transitionDelaySeconds = 0.0
-  var isFontSizeAdjustedToFit = false
-  var maxLineCount = 0
+  /** RN's adjustsFontSizeToFit, recorded from its own setter ([setAdjustFontSizeToFit]). */
+  private var isFontSizeAdjustedToFit = false
 
   var revealMode = TextTransitionMode.NONE
   var revealDurationSeconds = 0.0
@@ -104,6 +136,26 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
   private var textBeforeUpdate: String? = null
   /** Settings of the transition on screen. */
   private var runningOptions: TransitionOptions? = null
+  /**
+   * Largest font size (px) RN requested for the latest text, and for the one before it: RN
+   * hands the view an unscaled Spannable ([setSpanned]) and adjustsFontSizeToFit scales its
+   * size spans in place when it draws.
+   */
+  private var requestedTextSize = 0f
+  private var previousRequestedTextSize = 0f
+  /** Throwaway recording RN's onDraw fits the font size into ([fitFontSizeLikeRN]). */
+  private var fitNode: RenderNode? = null
+
+  override fun setAdjustFontSizeToFit(adjustsFontSizeToFit: Boolean) {
+    isFontSizeAdjustedToFit = adjustsFontSizeToFit
+    super.setAdjustFontSizeToFit(adjustsFontSizeToFit)
+  }
+
+  override fun setSpanned(spanned: Spannable) {
+    previousRequestedTextSize = requestedTextSize
+    requestedTextSize = largestTextSize(spanned)
+    super.setSpanned(spanned)
+  }
 
   private fun contentOptions() =
       TransitionOptions(
@@ -134,7 +186,8 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
    */
   private class OldText(
       val text: String,
-      val lineCount: Int,
+      /** Lines, truncation and font scale of the old text, from RN's layout of it. */
+      val layout: TextLayoutSummary,
       /**
        * The whole old text, drawn in view coordinates at the old position. Null while a
        * transition runs: its segments already are the old text.
@@ -142,8 +195,13 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
       val node: RenderNode?,
       /** Rect of every segment, in view coordinates at the old position. */
       val segmentRects: Map<IntRange, RectF>,
+      /** Where the view was in its parent (fallback when [anchorReference] changed). */
       val left: Int,
       val top: Int,
+      /** Where the view was relative to [anchorReference] (see [measureAnchor]). */
+      val anchorX: Float,
+      val anchorY: Float,
+      val anchorReference: ViewParent?,
       /** Settings the change animates with. */
       val options: TransitionOptions,
   )
@@ -168,31 +226,38 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     // A pending reveal shows whatever the text is when it starts.
     if (isRevealPending) return
     // transitionKey: animate only if the key changed since the last text change (no key:
-    // always). A change that doesn't animate swaps instantly from rest, but retargets a
-    // running transition: snapping what is on screen would jump.
+    // always). A change that doesn't animate swaps instantly from rest. While a transition runs
+    // it lands it: re-aims it at the new text (with its look, e.g. the reveal's) and keeps its
+    // end, so one animation never turns into a chain. Hold / start / land is decided in onDraw.
     val isRunning = isTransitionRunning()
-    val keyAllows = transitionKey == null || transitionKey != keyAtLastTextChange
+    val animates = TextChangeDecision.changeAnimates(transitionMode, transitionKey, keyAtLastTextChange)
     val options =
         when {
-          // A change that doesn't animate never waits: it retargets at once, or joins the
-          // running transition's start if that is still in its delay.
-          transitionMode != TextTransitionMode.NONE && (keyAllows || isRunning) ->
-              contentOptions().let { if (keyAllows) it else it.copy(delaySeconds = 0.0) }
-          // e.g. a reveal with contentTransition 'none': carry on with the reveal's look.
-          isRunning -> runningOptions?.copy(delaySeconds = 0.0)
+          animates -> contentOptions()
+          isRunning ->
+              (runningOptions ?: contentOptions()).copy(delaySeconds = 0.0, minIntervalSeconds = 0.0, lands = true)
           else -> null
         } ?: return
     val oldLayout = layout
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || oldLayout == null || !isAttachedToWindow || width == 0) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !isAttachedToWindow) {
       cancelTransition()
       return
     }
+    val hasSegments = transition?.hasSegments == true
     pendingChange =
-        if (transition?.hasSegments == true) {
+        when {
           // Retargeting: the segments on screen are the old text; skip re-recording it.
-          OldText(oldLayout.text.toString(), oldLayout.lineCount, null, emptyMap(), left, top, options)
-        } else {
-          captureOldText(oldLayout, options)
+          hasSegments && oldLayout != null ->
+              oldText(oldLayout.text.toString(), layoutSummary(oldLayout, previousRequestedTextSize), null, emptyMap(), options)
+          // Empty old text (the view may have no width, or no Layout yet): nothing to capture,
+          // every segment of the new text arrives ('' → text, same plan as iOS).
+          textBeforeUpdate.isNullOrEmpty() ->
+              oldText("", TextLayoutSummary.EMPTY, null, emptyMap(), options)
+          oldLayout == null || width == 0 -> {
+            cancelTransition()
+            return
+          }
+          else -> captureOldText(oldLayout, options)
         }
   }
 
@@ -243,11 +308,16 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     // Rects of the segments a plan can refer to: this unit's, plus the whole text (fallbacks).
     val ranges = TextTransitionPlan.segmentRanges(text, options.unit) + listOfNotNull(text.indices.takeIf { text.isNotEmpty() })
     val rects = ranges.associateWith { range -> textRect(oldLayout, originX, originY, range) }
-    return OldText(text, oldLayout.lineCount, node, rects, left, top, options)
+    return oldText(text, layoutSummary(oldLayout, previousRequestedTextSize), node, rects, options)
   }
 
   override fun onDraw(canvas: Canvas) {
     val pending = pendingChange
+    if (isFontSizeAdjustedToFit &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+        (pending != null || isRevealPending || heldChange != null)) {
+      fitFontSizeLikeRN()
+    }
     val newLayout = layout
     if (isRevealPending && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && newLayout != null) {
       isRevealPending = false
@@ -262,24 +332,35 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
       if (pending != null) {
         pendingChange = null
         // A transition still in its delay hasn't moved anything yet: a change re-aims it
-        // (keeping its start) instead of being held.
-        val isHeld =
-            running != null &&
-                (heldChange != null ||
-                    (pending.node == null && now < nextAllowedMs && !running.isWaitingToStart(now)))
-        if (running != null && isHeld) {
-          // Too soon after the last transition: keep showing the segments (moved with the view).
-          running.shiftAll((pending.left - left).toFloat(), (pending.top - top).toFloat())
-          if (heldChange == null) heldChange = pending
-        } else if (pending.text != newLayout.text.toString()) {
-          startOrRetarget(pending, newLayout, canvas)
+        // (keeping its start) instead of being held (JOIN).
+        val decision =
+            TextChangeDecision.decide(
+                animates = !pending.options.lands,
+                isRunning = running != null,
+                isWaitingToStart = running?.isWaitingToStart(now) == true,
+                hasHeldChange = heldChange != null,
+                isTooSoon = pending.node == null && now < nextAllowedMs)
+        when {
+          // Nothing is running any more: RN's text, at once.
+          decision == TextChangeDecision.INSTANT -> {}
+          running != null && decision == TextChangeDecision.HOLD -> {
+            // Too soon after the last transition: keep showing the segments (moved with the
+            // view). A change that may not animate only gets here while an allowed one is held:
+            // it becomes part of it (the held transition runs once, to the latest text).
+            moveForChange(running, pending)
+            running.shiftAll(changeOffsetX, changeOffsetY)
+            trackAnchor()
+            if (heldChange == null) heldChange = pending
+          }
+          pending.text != newLayout.text.toString() -> startOrRetarget(pending, newLayout, canvas)
         }
       }
       val held = heldChange
       if (held != null && now >= nextAllowedMs) {
         heldChange = null
         if (held.text != newLayout.text.toString()) {
-          startOrRetarget(OldText(held.text, held.lineCount, null, emptyMap(), left, top, held.options), newLayout, canvas)
+          // The segments were already moved with the view while the change was held.
+          startOrRetarget(oldText(held.text, held.layout, null, emptyMap(), held.options), newLayout, canvas)
         }
       }
     } else {
@@ -287,11 +368,15 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     }
     val current = transition
     if (current != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      followAnchor(current)
       if (current.draw(canvas)) {
         postInvalidateOnAnimation()
         return
       }
+      // This frame records RN's text instead: nothing draws the transition's nodes any more.
+      current.release()
       transition = null
+      trackedReference = null
     }
     super.onDraw(canvas)
   }
@@ -306,6 +391,106 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     transition = null
     heldChange = null
     runningOptions = null
+    trackedReference = null
+  }
+
+  /*
+   * Where the text is on screen, ignoring scrolling. Leaving segments (and ones waiting to
+   * leave) stay where they were relative to the nearest scroll container's content, or the root
+   * when there is none, whatever moved: the view, its parent or any ancestor (e.g. a pill that
+   * shrinks while the text's frame inside it stays the same). Measured before RN applies a
+   * change (prepareForTextChange: a Fabric batch applies every state update before any layout),
+   * again when the change is drawn, and on every frame while a transition runs (ancestor
+   * animations). Scrolling the container changes none of it, so glyphs scroll with the content.
+   */
+
+  /** Result of [measureAnchor] (fields: no allocation per frame). */
+  private var anchorX = 0f
+  private var anchorY = 0f
+  private var anchorReference: ViewParent? = null
+  /** The anchor the leaving segments are placed for (null: none yet). */
+  private var trackedAnchorX = 0f
+  private var trackedAnchorY = 0f
+  private var trackedReference: ViewParent? = null
+  /** Result of [measureChangeOffset]. */
+  private var changeOffsetX = 0f
+  private var changeOffsetY = 0f
+
+  /**
+   * The view's origin relative to the nearest scroll container's content (or the root): the sum
+   * of left/top + translation up the parent chain, minus the scroll of the ancestors in between
+   * (not the container's own scroll).
+   */
+  private fun measureAnchor() {
+    var x = 0f
+    var y = 0f
+    var view: View = this
+    while (true) {
+      x += view.left + view.translationX
+      y += view.top + view.translationY
+      val parent = view.parent
+      if (parent !is View || isScrollContainer(parent)) {
+        anchorReference = parent
+        break
+      }
+      x -= parent.scrollX
+      y -= parent.scrollY
+      view = parent
+    }
+    anchorX = x
+    anchorY = y
+  }
+
+  private fun oldText(
+      text: String,
+      layout: TextLayoutSummary,
+      node: RenderNode?,
+      rects: Map<IntRange, RectF>,
+      options: TransitionOptions,
+  ): OldText {
+    measureAnchor()
+    return OldText(text, layout, node, rects, left, top, anchorX, anchorY, anchorReference, options)
+  }
+
+  /** The leaving segments are placed for where the view is now. */
+  private fun trackAnchor() {
+    measureAnchor()
+    trackedAnchorX = anchorX
+    trackedAnchorY = anchorY
+    trackedReference = anchorReference
+  }
+
+  /** Every frame of a transition: leaving segments stay put while the view or an ancestor moves. */
+  private fun followAnchor(running: Transition) {
+    if (trackedReference == null) return
+    measureAnchor()
+    if (anchorReference === trackedReference) {
+      running.shiftLeaving(trackedAnchorX - anchorX, trackedAnchorY - anchorY)
+    }
+    trackedAnchorX = anchorX
+    trackedAnchorY = anchorY
+    trackedReference = anchorReference
+  }
+
+  /**
+   * A change whose old text was on screen at [old]'s anchor: leaving segments are moved to that
+   * anchor (in case something moved since the last frame), then [changeOffsetX]/[changeOffsetY]
+   * is how far the old origin is from the view's origin now, in view coordinates: everything on
+   * screen is shifted by it, so nothing jumps, and kept segments slide from there.
+   */
+  private fun moveForChange(running: Transition?, old: OldText) {
+    if (running != null && trackedReference != null && trackedReference === old.anchorReference) {
+      running.shiftLeaving(trackedAnchorX - old.anchorX, trackedAnchorY - old.anchorY)
+    }
+    measureAnchor()
+    if (old.anchorReference != null && old.anchorReference === anchorReference) {
+      changeOffsetX = old.anchorX - anchorX
+      changeOffsetY = old.anchorY - anchorY
+    } else {
+      // Moved to another scroll container or root: only the view's own move is known.
+      changeOffsetX = (old.left - left).toFloat()
+      changeOffsetY = (old.top - top).toFloat()
+    }
   }
 
   private fun applyTextPaintState() {
@@ -321,15 +506,28 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
       cancelTransition()
       return
     }
-    val options = old.options
+    var options = old.options
+    if (options.lands) {
+      // Re-aims the running transition; with none running the change is instant.
+      val running = transition?.takeIf { it.hasSegments } ?: return
+      // Past its delay only what changed is replaced, all at once (the running stagger wave
+      // carries on); in its delay it is re-aimed as a whole.
+      if (!running.isWaitingToStart(AnimationUtils.currentAnimationTimeMillis())) {
+        options = options.copy(scope = TextTransitionScope.CHANGED, staggerSeconds = 0.0)
+      }
+    }
     val newText = newLayout.text.toString()
     var mode = options.mode
+    // Truncated or scaled text (numberOfLines / adjustsFontSizeToFit), or numeric over several
+    // lines: whole text. Read from RN's layouts of both texts.
     val needsWholeText =
-        isFontSizeAdjustedToFit ||
-            maxLineCount > 0 ||
-            (mode.isNumeric &&
-                options.unit != TextTransitionUnit.WHOLE &&
-                (old.lineCount > 1 || newLayout.lineCount > 1))
+        TextTransitionFallback.wholeText(
+            mode,
+            options.unit,
+            isReveal = false,
+            adjustsFontSizeToFit = isFontSizeAdjustedToFit,
+            oldLayout = old.layout,
+            newLayout = layoutSummary(newLayout, requestedTextSize))
     val plan =
         if (needsWholeText) {
           mode = TextTransitionMode.FADE
@@ -337,10 +535,13 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
         } else {
           TextTransitionPlan.plan(old.text, newText, mode, options.direction, options.unit, options.scope)
         }
+    moveForChange(transition, old)
     val current = transition ?: Transition().also { transition = it }
     // A change mid-transition retargets from what is on screen.
-    current.retarget(plan, mode, old, newLayout, options)
-    runningOptions = options
+    current.retarget(plan, mode, old, newLayout, options, changeOffsetX, changeOffsetY)
+    trackAnchor()
+    // A change that lands keeps the running transition's settings.
+    if (!options.lands) runningOptions = options
   }
 
   private fun startReveal(newLayout: Layout, canvas: Canvas) {
@@ -354,16 +555,66 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     val options = revealOptions()
     var mode = options.mode
     val plan =
-        if (isFontSizeAdjustedToFit || maxLineCount > 0) {
-          // Same fallback as a change: truncation and font scaling are whole-text.
+        if (TextTransitionFallback.wholeText(
+            mode,
+            options.unit,
+            isReveal = true,
+            adjustsFontSizeToFit = isFontSizeAdjustedToFit,
+            oldLayout = TextLayoutSummary.EMPTY,
+            newLayout = layoutSummary(newLayout, requestedTextSize))) {
+          // Same fallback as a change: truncated or scaled text fades in as a whole.
           mode = TextTransitionMode.FADE
           TextTransitionPlan.wholeText("", text)
         } else {
           TextTransitionPlan.reveal(text, mode, options.direction, options.unit)
         }
     val reveal = Transition().also { transition = it }
-    reveal.retarget(plan, mode, OldText("", 0, null, emptyMap(), left, top, options), newLayout, options)
+    reveal.retarget(plan, mode, oldText("", TextLayoutSummary.EMPTY, null, emptyMap(), options), newLayout, options, 0f, 0f)
     runningOptions = options
+    trackAnchor()
+  }
+
+  /**
+   * adjustsFontSizeToFit: RN fits the font size of new text in its own onDraw (ReactTextView),
+   * which runs after ours has read the new Layout. Let it fit first, drawing into a throwaway
+   * recording, so the fallback and the segments see the Layout RN draws.
+   */
+  @RequiresApi(Build.VERSION_CODES.Q)
+  private fun fitFontSizeLikeRN() {
+    val node = fitNode ?: RenderNode("JBFitFontSize").also { fitNode = it }
+    node.setPosition(0, 0, max(width, 1), max(height, 1))
+    val recording = node.beginRecording()
+    try {
+      super.onDraw(recording)
+    } finally {
+      node.endRecording()
+      node.discardDisplayList()
+    }
+  }
+
+  /** What RN's layout did to a text: lines, truncation, font scale (adjustsFontSizeToFit). */
+  private fun layoutSummary(layout: Layout, requestedTextSize: Float): TextLayoutSummary {
+    val usedTextSize = if (isFontSizeAdjustedToFit) largestTextSize(layout.text) else 0f
+    val scale = if (usedTextSize > 0f && requestedTextSize > 0f) usedTextSize.toDouble() / requestedTextSize else 1.0
+    return TextLayoutSummary(layout.lineCount, isTruncated(layout), scale)
+  }
+
+  /**
+   * Whether RN's layout hides part of the text. ReactTextView sets maxLines to numberOfLines
+   * and ellipsizes the end (no ellipsis with ellipsizeMode 'clip' or adjustsFontSizeToFit: the
+   * lines past maxLines are clipped, or left out of the layout). A line wider than the layout
+   * is cut off at the edge too.
+   */
+  private fun isTruncated(layout: Layout): Boolean {
+    val lineCount = layout.lineCount
+    if (lineCount == 0) return false
+    // TextView.getMaxLines(): numberOfLines, or Int.MAX_VALUE (ViewDefaults) without it.
+    val lineLimit = maxLines.takeIf { it > 0 } ?: Int.MAX_VALUE
+    if (lineCount > lineLimit) return true
+    for (line in 0 until lineCount) {
+      if (layout.getEllipsisCount(line) > 0 || layout.getLineWidth(line) > layout.width + 0.5f) return true
+    }
+    return layout.getLineEnd(lineCount - 1) < layout.text.length
   }
 
   /** Glyph bounds of [range] (end exclusive), in view coordinates. */
@@ -409,7 +660,13 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     var hasPendingLeave = false
     var leaveStartMs = 0L
     var leaveDuration = 0.0
-    /** For an arriving segment: the leaving segment it replaces in its slot. */
+    /**
+     * For an arriving segment: the leaving segment it replaces in its slot, while that one is
+     * still on screen. Never a strong link to older generations: cleared when this segment
+     * leaves, and when the partner is gone ([Transition.releaseStalePartners]); iOS's is weak.
+     * Otherwise every replaced generation (its RenderNode and the old-text node it draws) stays
+     * reachable while changes keep coming (roll, scope all: native heap grew without bound).
+     */
     var partner: Segment? = null
     /**
      * Leaving segments never move sideways: they rise/fade from where they were when they were
@@ -500,10 +757,28 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
     var nextRetargetMs = 0L
       private set
 
+    /**
+     * When everything on screen has settled or left. Changes that may not animate
+     * ([TransitionOptions.lands]) never move it later.
+     */
+    private var endMs = 0L
+
+    /** Direction of the transition that started the running one; changes that land keep it. */
+    private var runningDirection = 1
+
     /** Moves everything on screen (the view moved under it) without retargeting. */
     fun shiftAll(dx: Float, dy: Float) {
       if (abs(dx) < 0.001f && abs(dy) < 0.001f) return
       for (segment in current) segment.shift(dx, dy)
+      for (segment in leaving) segment.shift(dx, dy)
+    }
+
+    /**
+     * Moves leaving segments (and ones waiting to leave) only: they stay where they are on
+     * screen while the view or an ancestor moves; kept and arriving ones move with the view.
+     */
+    fun shiftLeaving(dx: Float, dy: Float) {
+      if (abs(dx) < 0.001f && abs(dy) < 0.001f) return
       for (segment in leaving) segment.shift(dx, dy)
     }
     /** Segments of earlier text, on their way out. */
@@ -519,36 +794,48 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
         old: OldText,
         newLayout: Layout,
         options: TransitionOptions,
+        /** How far the view's old origin is from its new one (see [moveForChange]). */
+        viewOffsetX: Float,
+        viewOffsetY: Float,
     ) {
       val now = AnimationUtils.currentAnimationTimeMillis()
       val motion = SegmentMotion.forMode(mode)
-      val direction = plan.direction
+      val isWaiting = isWaitingToStart(now)
+      // A change that may not animate re-aims the running transition and keeps its end (and its
+      // direction). Past the delay it also starts no new wave: no stagger, no hurry, and each
+      // changed position's glyph takes over the timeline of the one it replaces.
+      val reaims = options.lands && hasSegments
+      val landsNow = reaims && !isWaiting
+      val deadlineMs = endMs
+      if (!reaims) runningDirection = plan.direction
+      val direction = runningDirection
       val duration = options.durationSeconds
-      val staggerStepMs = TextTransitionTiming.staggerStep(options.staggerSeconds, plan.maxStaggerIndex) * 1000
+      val staggerStepMs =
+          if (landsNow) 0.0 else TextTransitionTiming.staggerStep(options.staggerSeconds, plan.maxStaggerIndex) * 1000
       // Every position's schedule (leaving, kept, arriving) counts from baseMs: the delay after
       // the change, or the start of the running transition if it is still waiting for it.
       val baseMs =
-          if (isWaitingToStart(now)) transitionStartMs
-          else now + (max(0.0, options.delaySeconds) * 1000).toLong()
-      transitionStartMs = baseMs
+          if (isWaiting) transitionStartMs
+          else now + (if (reaims) 0L else (max(0.0, options.delaySeconds) * 1000).toLong())
       val baseDelayMs = baseMs - now
       val hurryDuration = TextTransitionTiming.hurryDuration(duration)
-      // Minimum interval: automatic is "this transition has landed" (its stagger spread plus
-      // a segment's settle time).
-      val settleTime = TextTransitionTiming.settleTime(options.mode, duration)
-      val minInterval =
-          when {
-            settleTime <= 0 || options.minIntervalSeconds == 0.0 -> 0.0
-            options.minIntervalSeconds > 0 -> options.minIntervalSeconds
-            else -> staggerStepMs * plan.maxStaggerIndex / 1000 + settleTime
-          }
-      // Counted from the transition's start (after its delay).
-      nextRetargetMs = baseMs + (minInterval * 1000).toLong()
+      if (!reaims) {
+        transitionStartMs = baseMs
+        // Minimum interval: automatic is "this transition has landed" (its stagger spread plus
+        // a segment's settle time).
+        val settleTime = TextTransitionTiming.settleTime(options.mode, duration)
+        val minInterval =
+            when {
+              settleTime <= 0 || options.minIntervalSeconds == 0.0 -> 0.0
+              options.minIntervalSeconds > 0 -> options.minIntervalSeconds
+              else -> staggerStepMs * plan.maxStaggerIndex / 1000 + settleTime
+            }
+        // Counted from the transition's start (after its delay).
+        nextRetargetMs = baseMs + (minInterval * 1000).toLong()
+      }
       val newOriginX = totalPaddingLeft.toFloat()
       val newOriginY = totalPaddingTop.toFloat()
-      // Keep what is on screen in place while the view moves under it.
-      val viewOffsetX = (old.left - left).toFloat()
-      val viewOffsetY = (old.top - top).toFloat()
+      // Keep what is on screen in place while the view (or an ancestor) moves under it.
       for (segment in current + leaving) segment.shift(viewOffsetX, viewOffsetY)
 
       // Earlier text that is still leaving hurries out, once: restarting the hurry on every
@@ -562,8 +849,9 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
           continue
         }
         // A staggered segment whose turn hasn't come is still what its slot shows: it keeps
-        // its schedule, so it leaves when its replacement arrives.
-        if (!segment.isHurrying && segment.isLeavingAt(now)) {
+        // its schedule, so it leaves when its replacement arrives. A change that lands keeps
+        // the running schedule: nothing hurries.
+        if (!landsNow && !segment.isHurrying && segment.isLeavingAt(now)) {
           segment.isHurrying = true
           segment.drift *= TextTransitionTiming.HURRY_DRIFT_FACTOR
           segment.start(Role.LEAVE, look, now, hurryDuration)
@@ -607,7 +895,11 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
         }
       }
 
+      // Segments told to leave by this change; the leaving cap never drops below twice that.
+      var leftByThisChange = 0
+
       fun leave(segment: Segment, delayMs: Long) {
+        leftByThisChange += 1
         val look = segment.lookAt(now)
         // From here on it only rises/fades where it is (a waiting leave doesn't follow its slot).
         segment.fixedTranslateX = look.translateX
@@ -615,6 +907,9 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
         segment.minScale = motion.minScale
         segment.hasBlur = segment.maxBlur > 0 && motion.hasBlur
         segment.isHurrying = false
+        // Only arriving segments use a partner; a leaving one keeping it would chain every
+        // earlier generation.
+        segment.partner = null
         if (delayMs > 0) {
           // Staggered: it keeps doing what it does until its turn.
           segment.leaveAt(now + delayMs, duration)
@@ -688,7 +983,45 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
             var startMs = baseMs + (op.staggerIndex * staggerStepMs).toLong()
             var segmentDuration = duration
             val young = takenOver[op.staggerIndex]
-            if (young != null) {
+            if (young != null && landsNow) {
+              // A change that lands replaces the glyph, not the motion: the new one carries on
+              // with the timeline of the one it replaces.
+              val youngNow = young.lookAt(now)
+              when {
+                // Still waiting for its turn: keep its schedule.
+                young.isWaitingAt(now) -> {
+                  start = young.from
+                  startMs = young.startMs
+                  segmentDuration = young.duration
+                }
+                // Landed (or about to): at rest at once, as after the transition.
+                young.endMs - now < TextTransitionTiming.MIN_LAND_WINDOW_MS || young.isAtRest(youngNow) -> {
+                  start = SegmentLook()
+                  startMs = now
+                  segmentDuration = TextTransitionTiming.durationForTotalTime(0.0)
+                }
+                // Arriving (straight at its final x): carry on with its rise.
+                young.from.opacity <= INVISIBLE_OPACITY && abs(young.from.translateX) < 0.01f -> {
+                  start = young.from
+                  startMs = young.startMs
+                  segmentDuration = young.duration
+                }
+                // Moving (a kept segment sliding): from where it is, landing when it would have.
+                else -> {
+                  start =
+                      youngNow.copy(
+                          translateX = youngNow.translateX + young.restRect.left - segment.restRect.left,
+                          translateY = youngNow.translateY + young.restRect.top - segment.restRect.top)
+                  startMs = now
+                  segmentDuration = TextTransitionTiming.durationForTotalTime((young.endMs - now) / 1000.0)
+                }
+              }
+              val partner = young.partner
+              segment.partner = partner
+              if (partner != null && partner.hasPendingLeave && partner.leaveStartMs > max(startMs, now)) {
+                partner.leaveAt(max(startMs, now), partner.leaveDuration)
+              }
+            } else if (young != null) {
               // The slot's previous arrival never got to show. Don't push the slot back: carry
               // on with its rise if it has started, otherwise keep its (earlier) start.
               if (young.startMs <= now) {
@@ -724,8 +1057,9 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
                           existing.from.opacity < 0.001f &&
                           existing.lookAt(now).opacity < motion.takeoverOpacity)
               val isReplaced = op.staggerIndex < 64 && (insertedIndices and (1L shl op.staggerIndex)) != 0L
-              if (isYoung && isReplaced) {
-                // Replaced before it showed: its replacement takes over its timeline.
+              if ((isYoung || landsNow) && isReplaced) {
+                // Replaced before it showed (or by a change that lands): its replacement takes
+                // over its timeline.
                 takenOver[op.staggerIndex] = existing
                 continue
               }
@@ -753,15 +1087,84 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
           if (overlapsOnScreen(onScreen, arriving.restRect)) old.leaveAt(arrivalMs, old.leaveDuration)
         }
       }
-      leaving.removeAll { now >= it.endMs }
-      // Bound the leaving pile: the oldest are the most faded.
-      val maxLeaving = maxOf(MIN_MAX_LEAVING, MAX_LEAVING_PER_SEGMENT * current.size)
-      if (leaving.size > maxLeaving) {
-        // Drop the most faded first, so what disappears is already (nearly) invisible.
-        leaving.sortByDescending { it.lookAt(now).opacity }
-        while (leaving.size > maxLeaving) leaving.removeAt(leaving.size - 1)
+      // A change that lands never moves the end: whatever would land later lands by then.
+      if (reaims) {
+        for (segment in current) fit(segment, deadlineMs, now)
+        leaving.removeAll { !fit(it, deadlineMs, now) }
       }
+      leaving.removeAll { now >= it.endMs }
+      // Bound the leaving pile: per position of the longer of the new text and what this change
+      // removes (a text that gets shorter, `SAR 1,234.55 → *****`, removes more segments than the
+      // new text has; a cap from the new text alone cut whole glyphs of the old one at once).
+      val maxLeaving = maxOf(MIN_MAX_LEAVING, MAX_LEAVING_PER_SEGMENT * max(current.size, leftByThisChange))
+      if (leaving.size > maxLeaving) {
+        // Drop the most faded first, so what disappears is already (nearly) invisible; among
+        // equally faded ones the oldest (stable sort, same as iOS).
+        leaving.sortBy { it.lookAt(now).opacity }
+        while (leaving.size > maxLeaving) leaving.removeAt(0)
+      }
+      releaseStalePartners()
+      endMs = max(now, max(current.maxOfOrNull { it.endMs } ?: now, leaving.maxOfOrNull { it.endMs } ?: now))
       invalidate()
+    }
+
+    /** Drops partners that are no longer on screen (what iOS's weak `partner` does). */
+    private fun releaseStalePartners() {
+      for (segment in current) {
+        val partner = segment.partner ?: continue
+        if (leaving.none { it === partner }) segment.partner = null
+      }
+    }
+
+    /**
+     * Frees the display lists of every node (segments, blur groups) once nothing draws them:
+     * call only from [draw]'s caller after the last frame, when the view records RN's text
+     * instead, so the native memory (and the old-text nodes they draw) goes now, not at the
+     * next GC.
+     */
+    fun release() {
+      for (segment in current) segment.node.discardDisplayList()
+      for (segment in leaving) segment.node.discardDisplayList()
+      for (node in levelNodes) node?.discardDisplayList()
+      for (list in levelSegments) list.clear()
+      current.clear()
+      leaving.clear()
+    }
+
+    /**
+     * Re-aims [segment] so that it has settled or left by [deadlineMs] (a change that lands).
+     * Returns false when it is a leave with no time left: the caller removes it.
+     */
+    private fun fit(segment: Segment, deadlineMs: Long, now: Long): Boolean {
+      if (segment.endMs <= deadlineMs + 1) return true
+      val windowMs = deadlineMs - now
+      if (windowMs < TextTransitionTiming.MIN_LAND_WINDOW_MS) {
+        if (segment.role == Role.LEAVE || segment.hasPendingLeave) return false
+        // At rest at once (its tiny duration keeps the end).
+        segment.start(Role.SETTLE, SegmentLook(), now, TextTransitionTiming.durationForTotalTime(0.0))
+        return true
+      }
+      if (segment.hasPendingLeave && segment.leaveStartMs > now) {
+        // Still waiting for its turn: keep it if there's time, leave faster.
+        val leaveStartMs =
+            if (deadlineMs - segment.leaveStartMs >= TextTransitionTiming.MIN_LAND_WINDOW_MS) segment.leaveStartMs else now
+        segment.leaveAt(leaveStartMs, TextTransitionTiming.durationForTotalTime((deadlineMs - leaveStartMs) / 1000.0))
+      } else if (!segment.hasPendingLeave &&
+          segment.startMs > now &&
+          deadlineMs - segment.startMs >= TextTransitionTiming.MIN_LAND_WINDOW_MS) {
+        // Waiting for its turn: keep its start, settle faster.
+        segment.start(
+            segment.role,
+            segment.from,
+            segment.startMs,
+            TextTransitionTiming.durationForTotalTime((deadlineMs - segment.startMs) / 1000.0))
+      } else {
+        // From where it is now, over what is left.
+        val look = segment.lookAt(now)
+        val role = if (segment.isLeavingAt(now)) Role.LEAVE else segment.role
+        segment.start(role, look, now, TextTransitionTiming.durationForTotalTime(windowMs / 1000.0))
+      }
+      return true
     }
 
     /** Draws the current frame; returns false once everything has settled or left. */
@@ -771,7 +1174,7 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
 
     fun draw(canvas: Canvas): Boolean {
       val now = AnimationUtils.currentAnimationTimeMillis()
-      leaving.removeAll { now >= it.endMs }
+      if (leaving.removeAll { now >= it.endMs }) releaseStalePartners()
       val isActive = leaving.isNotEmpty() || current.any { now < it.endMs }
       // Once settled, RN's own text drawing takes over (identical to <Text>).
       if (!isActive) return false
@@ -784,25 +1187,51 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
 
       for (level in BLUR_LEVELS - 1 downTo 1) {
         val segments = levelSegments[level]
-        if (segments.isEmpty()) continue
+        if (segments.isEmpty()) {
+          // Not drawn this frame: don't keep last frame's segments alive through its recording.
+          levelNodes[level]?.discardDisplayList()
+          continue
+        }
         val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) blurEffect(level, maxBlur) else null
         if (effect == null) {
           for (segment in segments) canvas.drawRenderNode(segment.node)
           continue
         }
         val group = levelNodes[level] ?: RenderNode("JBTextBlurLevel").also { levelNodes[level] = it }
-        val padding = (3 * maxBlur).roundToInt() + height
-        group.setPosition(-padding, -padding, width + padding, height + padding)
+        // A RenderEffect only renders inside its node's bounds, so the group covers every
+        // segment of this level where it is drawn now (leaving ones keep their old x, arriving
+        // ones their new one), not the view's current size: after `.89 → ''` the view has no
+        // width while the old glyphs are still rising out.
+        levelBounds.setEmpty()
+        for (segment in segments) unionDrawnBounds(segment.node, levelBounds)
+        val padding = ceil(3 * maxBlur)
+        val groupLeft = floor(levelBounds.left - padding).toInt()
+        val groupTop = floor(levelBounds.top - padding).toInt()
+        group.setPosition(groupLeft, groupTop, ceil(levelBounds.right + padding).toInt(), ceil(levelBounds.bottom + padding).toInt())
         group.clipToBounds = false
         group.setRenderEffect(effect)
         val recording = group.beginRecording()
-        recording.translate(padding.toFloat(), padding.toFloat())
+        recording.translate(-groupLeft.toFloat(), -groupTop.toFloat())
         for (segment in segments) recording.drawRenderNode(segment.node)
         group.endRecording()
         canvas.drawRenderNode(group)
       }
       for (segment in levelSegments[0]) canvas.drawRenderNode(segment.node)
       return true
+    }
+
+    /** Reused by [draw]: the bounds of one blur level's segments (no allocation per frame). */
+    private val levelBounds = RectF()
+
+    /** Adds where [node] draws (its bounds after translation and scale), in view coordinates. */
+    private fun unionDrawnBounds(node: RenderNode, into: RectF) {
+      val scaleX = node.scaleX
+      val scaleY = node.scaleY
+      val left = node.left + node.translationX + node.pivotX * (1 - scaleX)
+      val top = node.top + node.translationY + node.pivotY * (1 - scaleY)
+      val right = left + node.width * scaleX
+      val bottom = top + node.height * scaleY
+      into.union(min(left, right), min(top, bottom), max(left, right), max(top, bottom))
     }
 
     /** Applies the segment's look to its node and files it under its blur level. */

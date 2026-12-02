@@ -46,6 +46,38 @@ typedef NS_ENUM(NSInteger, JBTextSegmentChange) {
   JBTextSegmentChangeInserted,
 };
 
+/// What a text change does. Decided by the views (iOS `textMayHaveChanged`, Android
+/// `prepareForTextChange` + `onDraw`); pure so both platforms share
+/// fixtures/text-change-decisions.tsv (Android: `TextChangeDecision`).
+typedef NS_ENUM(NSInteger, JBTextChangeDecision) {
+  /// Nothing is running and the change doesn't animate: RN's text swaps at once.
+  JBTextChangeDecisionInstant = 0,
+  /// Runs contentTransition with its own clock (stagger wave, delay); retargets a running one.
+  JBTextChangeDecisionStart,
+  /// Roll throttle: the segments keep showing the old text until the running transition has
+  /// landed, then one transition (the held change's, which is allowed) runs to the latest text.
+  JBTextChangeDecisionHold,
+  /// The running transition is still in its delay: re-aim it at the new text, keep its start.
+  JBTextChangeDecisionJoin,
+  /// The change may not animate (transitionKey unchanged, or contentTransition 'none') but a
+  /// transition is running: re-aim it at the new text and keep its end. Never starts anything.
+  JBTextChangeDecisionLand,
+};
+
+/// What RN's own layout did to one text (old or new) of a change. Read from RN's layout by the
+/// views, never computed here. A text that isn't there (the reveal's old text) is
+/// JBTextLayoutSummaryEmpty.
+typedef struct {
+  /// Lines on screen.
+  NSUInteger lineCount;
+  /// Truncated by numberOfLines (ellipsis, or lines clipped with ellipsizeMode 'clip').
+  BOOL truncated;
+  /// adjustsFontSizeToFit: font size RN used / font size requested. 1: not scaled.
+  CGFloat scale;
+} JBTextLayoutSummary;
+
+extern const JBTextLayoutSummary JBTextLayoutSummaryEmpty;
+
 @interface JBTextTransitionOp : NSObject
 @property (nonatomic, readonly) JBTextSegmentChange change;
 /// Range in the old text (Kept, Removed); {NSNotFound, 0} otherwise.
@@ -89,6 +121,36 @@ typedef NS_ENUM(NSInteger, JBTextSegmentChange) {
 
 /// Whole-text cross-fade: one Removed op for all of the old text, one Inserted for the new.
 + (instancetype)wholeTextPlanFromText:(NSString *)oldText toText:(NSString *)newText;
+
+/// Whether a text change may animate: contentTransition isn't 'none' and, with a transitionKey
+/// (nil: none), the key differs from the key at the previous text change.
++ (BOOL)changeAnimatesWithMode:(JBTextTransitionMode)mode
+                           key:(nullable NSString *)key
+               keyAtLastChange:(nullable NSString *)keyAtLastChange;
+
+/// What a text change does. `isRunning`: a transition (a change or the reveal) is on screen;
+/// `isWaitingToStart`: it is still in its delay; `hasHeldChange`: a change is held back by the
+/// roll throttle; `isTooSoon`: the running transition started less than its minimum interval ago.
++ (JBTextChangeDecision)decisionForChangeThatAnimates:(BOOL)animates
+                                            isRunning:(BOOL)isRunning
+                                     isWaitingToStart:(BOOL)isWaitingToStart
+                                        hasHeldChange:(BOOL)hasHeldChange
+                                            isTooSoon:(BOOL)isTooSoon;
+/// Fixture name: instant, start, hold, join or land.
++ (NSString *)nameOfDecision:(JBTextChangeDecision)decision;
+
+/// Whether a change (or, with `isReveal`, the reveal) cross-fades the whole text instead of
+/// animating per segment: truncation in the old or the new text; with `adjustsFontSizeToFit`,
+/// either text drawn at a scale other than 1; numeric/roll (unit not 'whole') with either text
+/// over more than one line (changes only: multi-line text reveals per segment). Otherwise per
+/// segment, also with numberOfLines / adjustsFontSizeToFit set. Fixtures:
+/// fixtures/text-fallbacks.tsv (Android: `TextTransitionFallback.wholeText`).
++ (BOOL)needsWholeTextForMode:(JBTextTransitionMode)mode
+                         unit:(JBTextTransitionUnit)unit
+                     isReveal:(BOOL)isReveal
+         adjustsFontSizeToFit:(BOOL)adjustsFontSizeToFit
+                    oldLayout:(JBTextLayoutSummary)oldLayout
+                    newLayout:(JBTextLayoutSummary)newLayout;
 
 /// Fixture format: "=kept -removed +inserted", spaces inside segments as "␠".
 - (NSString *)fixtureDescriptionWithOldText:(NSString *)oldText newText:(NSString *)newText;

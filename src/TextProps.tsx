@@ -39,6 +39,10 @@ export type ContentTransitionScope = "all" | "numbers" | "changed";
  *   `direction: 'up'`, `duration: 200`, `stagger: 30`.
  * - `blur`: changed segments blur out and in, in place.
  * - `fade`: changed segments cross-fade.
+ *
+ * The whole text cross-fades instead when the old or the new text is truncated
+ * (`numberOfLines`), scaled by `adjustsFontSizeToFit`, or, for `numeric` / `roll`, laid out on
+ * more than one line. Text that fits animates normally, with or without those props.
  */
 export type ContentTransition =
   | ContentTransitionType
@@ -66,7 +70,8 @@ export type ContentTransition =
        * `roll` only. Milliseconds between two rolls. Changes that arrive sooner are held
        * back; when the time is up the text rolls once to the latest value, so the last
        * change is always shown. By default a roll waits until the previous one has landed
-       * (its stagger spread plus ~0.65 × duration). `0` rolls on every change.
+       * (its stagger spread plus ~0.65 × duration). `0` rolls on every change. Changes that
+       * don't animate (`transitionKey` unchanged) are never held: they land the running roll.
        */
       minInterval?: number;
       /**
@@ -74,7 +79,7 @@ export type ContentTransition =
        * stagger schedule, leaving and arriving, shifts by it). The old text stays on screen
        * meanwhile. A change that arrives during the delay joins the pending transition (it
        * re-aims at the newest text and keeps the original start). With `transitionKey`, changes
-       * that don't animate ignore it. Defaults to 0.
+       * that don't animate ignore it (see `TransitionKey`). Defaults to 0.
        *
        * Two texts side by side read as one wave when the second one's `delay` is the first
        * one's length × `stagger`.
@@ -116,9 +121,18 @@ export type TransitionKeyValue = string | number | boolean | null | undefined;
 
 /**
  * Like SwiftUI's `.animation(_:value:)`: when set, a text change runs `contentTransition`
- * only if the key changed with it; other text changes swap instantly. An array compares like
- * a React dependency array (any element changed, or the length). Set it in the same update as
- * the text: as a prop next to `text`, or returned with `text` from `useAnimatedProps`.
+ * only if the key changed with it. An array compares like a React dependency array (any
+ * element changed, or the length). Set it in the same update as the text: as a prop next to
+ * `text`, or returned with `text` from `useAnimatedProps`.
+ *
+ * A text change whose key didn't change never starts an animation:
+ * - nothing animating: the text swaps instantly;
+ * - a transition (or the `reveal`) still playing: it is re-aimed at the new text and still
+ *   lands when it would have. Only what changed is replaced, glyphs that already landed swap
+ *   in place, nothing is held back and no new stagger wave starts. So hiding/showing a
+ *   balance and then dragging a chart rolls once, then the values swap instantly, however
+ *   many changes arrive meanwhile.
+ * The same applies to every change with `contentTransition` `'none'` (e.g. during a `reveal`).
  */
 export type TransitionKey = TransitionKeyValue | TransitionKeyValue[];
 

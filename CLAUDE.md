@@ -35,15 +35,24 @@ touching transition code and update it when a decision changes.
   key. With `reveal` `none` (default) `'' → text` is an ordinary change. iOS keeps it pending
   until `didMoveToWindow` (mount happens off-window); Android starts it on the first draw. Plan:
   `revealPlanForText:` / `TextTransitionPlan.reveal` (fixture mode `reveal:<type>[:unit]`).
-  Recycling resets it. Changes during a reveal retarget it (with `contentTransition` `none`, they
-  keep the reveal's look).
+  Recycling resets it. Allowed changes during a reveal retarget it; changes that may not animate
+  (key unchanged, or `contentTransition` `none`) land it (keep the reveal's look and end).
 - `transitionKey` (top-level prop): when set, a text change runs `contentTransition` only if the
   key differs from the key at the previous text change (a key change alone arms the next text
-  change). From rest, other text changes swap instantly (no layers/nodes, no roll hold); while a
-  transition runs they retarget it. Canonical encoding: `TransitionKey.h` (iOS, from the raw
-  prop value) / `TransitionKey.kt` (Android, from `Dynamic`), checked by
-  `fixtures/transition-keys.tsv`. The decision itself lives in the views
-  (`textMayHaveChanged` / `prepareForTextChange` + `onTextApplied`).
+  change). Canonical encoding: `TransitionKey.h` (iOS, from the raw prop value) /
+  `TransitionKey.kt` (Android, from `Dynamic`), checked by `fixtures/transition-keys.tsv`.
+- **Land and stop.** A change that may not animate (key set and unchanged, or contentTransition
+  `none`) never starts a transition, directly or through a held change. What a change does
+  (`instant` / `start` / `hold` / `join` / `land`) is a pure function in the plan files
+  (`changeAnimatesWithMode:` + `decisionForChangeThatAnimates:` / `TextChangeDecision`), checked
+  by `fixtures/text-change-decisions.tsv`; the views act on it (`textMayHaveChanged` /
+  `prepareForTextChange` + `onDraw`). From rest: instant. In the running transition's delay:
+  join (as before). While one runs: `land` (animators `lands:` / `TransitionOptions.lands`): re-aim
+  it with its own settings and direction, scope `changed`, no stagger/delay/hold/hurry; each
+  changed glyph takes over the replaced segment's timeline (at rest if that one had landed); then
+  every timeline is clamped to the running transition's end (`_endTime` / `endMs`; < 50 ms left:
+  at rest at once). While an allowed change is held, later ones join the hold (the held
+  transition runs once, to the latest text). Example: `only=burst` card.
 
 - `roll` is for values that change quickly (chart scrubbing, sliders). It uses `numeric`'s
   segmentation, slots, caps and fallbacks (`isNumericMode:` / `isNumeric`). `scope` (roll only)
@@ -59,6 +68,16 @@ touching transition code and update it when a decision changes.
   (`minIntervalFactor` in the motion table). iOS: `shouldHoldChange` / `holdChangeWithViewOffset:`
   / `showHeldChange` in the component view (timer); Android: `heldChange` in `onDraw`. Other
   types are not throttled.
+- **Whole-text fallback** only when RN's layout says so: the old or the new text is truncated
+  (`numberOfLines`: ellipsis, clipped lines, a line cut at the edge), or scaled by
+  `adjustsFontSizeToFit` (scale ≠ 1), or (numeric/roll, unit not `whole`, changes only) either
+  text has more than one line. `numberOfLines={1}` + a label that fits rolls. Pure function
+  `needsWholeTextForMode:` / `TextTransitionFallback.wholeText`, checked by
+  `fixtures/text-fallbacks.tsv`. Inputs: iOS `JBTextSnapshot.truncated` / `fontScale` (RN's
+  text storage vs the unscaled attributed string); Android `layoutSummary()` (old `Layout`
+  captured before RN's update, new one in `onDraw`; scale = `AbsoluteSizeSpan` size / the size
+  recorded in `setSpanned`). Android lets RN fit the font size first (`fitFontSizeLikeRN`: RN
+  does it in its own `onDraw`, after ours). Example: `only=axis&autorun=1`.
 - `stagger` (any type; default 0) delays each changed position by `index × stagger` after the
   first changed position, in logical order; the total spread is capped at 300 ms. The index
   (`staggerIndex`) is computed in the plan files and checked by the fixtures' last column.
@@ -69,17 +88,17 @@ touching transition code and update it when a decision changes.
   text and keeps the original start (animators: `_transitionStart` / `transitionStartMs`;
   `isWaitingToStart`). Later changes get their own delay. With `transitionKey`, a change that
   doesn't animate ignores the delay (instant from rest; joins a transition still in its
-  delay; otherwise retargets at once). The roll throttle doesn't hold a change while the
+  delay; otherwise lands it, see "Land and stop"). The roll throttle doesn't hold a change while the
   transition is in its delay (it re-aims instead), and its wait counts from the transition's
   start (after the delay). Two nodes side by side (Malaa's integer + decimals) read as one
   wave when the second's `delay` is the first's positions × its (capped) stagger step.
 
 | Piece | iOS | Android |
 |---|---|---|
-| Plan: segmentation, diff, direction (pure, unit-tested) | `ios/JBTextTransitionPlan.{h,mm}` | `TextTransitionPlan.kt` |
+| Plan: segmentation, diff, direction, change decision, whole-text fallback (pure, unit-tested) | `ios/JBTextTransitionPlan.{h,mm}` | `TextTransitionPlan.kt` |
 | Timing + per-segment looks (keep in sync) | `ios/JBTextTransitionAnimator.mm` | `TextTransitionTiming.kt` |
 | Rendering (stateful: per-segment timelines, retargets mid-transition) | `JBTextTransitionAnimator` (CALayers, vImage blur levels, cache) | `JBAnimatedTextView.Transition` (RenderNodes; blur quantised to 4 levels, one `RenderEffect` group node per level) |
-| Hook | `JBAnimatedTextComponentView` `finalizeUpdates:` → `textMayHaveChanged`, `didMoveToWindow` (reveal) | `JBAnimatedTextViewManager.updateExtraData` → `prepareForTextChange()` / `onTextApplied()`; reveal in `onDraw` |
+| Hook | `JBAnimatedTextComponentView` `finalizeUpdates:` → `textMayHaveChanged` (acts on the decision), `didMoveToWindow` (reveal) | `JBAnimatedTextViewManager.updateExtraData` → `prepareForTextChange()` / `onTextApplied()`; decision, hold and reveal in `onDraw` |
 | `transitionKey` encoding | `cpp/.../TransitionKey.h` | `TransitionKey.kt` |
 
 Rules:
@@ -107,15 +126,37 @@ Rules:
   segment that is replaced before it showed (still waiting, or fainter than the mode's
   `takeoverOpacity`; `roll` only) hands its timeline to its replacement, so scrubbing never
   pushes trailing digits back or leaves fast-changing digits invisible.
-- **Changes every frame must stay bounded.** Leaving segments hurry out once and are capped;
-  unchanged segments are reused. After touching the animators, run the example's "Stress: 4
-  texts every frame" card for 30 s with `blur` and check memory stays flat (iOS:
+- **"Where it was" means relative to the anchor, not the parent.** The anchor is the view's
+  origin in the nearest scroll container's *content* (or the window / root): iOS converts
+  into the nearest `UIScrollView` or the window; Android sums `left`/`top` + translation up the
+  parents, minus the scroll of the ones in between, until a `ScrollView` /
+  `HorizontalScrollView` / `ScrollingView` or the root. Scrolling never changes it (glyphs
+  scroll with the content); the view, its parent or any ancestor moving does (Malaa's
+  right-anchored pill shrinks: the integer's frame in the pill is unchanged but it moves on
+  screen). Captured before RN applies a change (iOS `mountingTransactionWillMount:`
+  (`RCTMountingTransactionObserving`); Android `prepareForTextChange`, since a Fabric batch
+  applies every state update before any layout), compared when the change is applied: every
+  segment on screen is shifted by the difference (kept segments slide from there, arrivals
+  land at their final x in the view). While a transition runs, leaving segments (incl. waiting
+  ones) follow it every frame (`shiftLeavingBy:` / `shiftLeaving`; iOS: `didMount` + a run
+  loop observer just before Core Animation's commit; Android: `onDraw`); kept and arriving
+  segments move with the view. Example: `only=pill&autorun=1`.
+- **Changes every frame must stay bounded.** Leaving segments hurry out once and are capped
+  (2 × the longer of the new text's segments and the segments this change removes, so a text
+  that gets shorter never loses glyphs at once; most faded first, oldest among ties);
+  unchanged segments are reused. Segments never keep strong links to replaced generations
+  (Android: `partner` is cleared when a segment leaves or its partner is gone, like iOS's weak
+  one; a finished transition discards its nodes' display lists). After touching the animators,
+  run the example's "Stress: 4 texts every frame" card for 30 s with `blur` (and 90 s with
+  `roll`, scope `all`) and check memory stays flat (iOS:
   `ps -o rss= -p <pid>`; Android: `dumpsys meminfo` + `dumpsys gfxinfo`) and close to `none`.
   The emulator is noisy: compare medians of 3 alternating runs, never single runs.
 - **Android: never put a `RenderEffect` on individual segment nodes.** Each effect is an
   offscreen pass; blur goes through the per-level group nodes.
 - **Android must capture the old text before RN updates it.** `TextView` reuses its
   `BoringLayout` for single-line text, so a kept reference to the old `Layout` shows the new text.
+  An empty old text has nothing to capture (the view has width 0): `'' → text` still animates
+  (every segment arrives, drawn from the new `Layout`), like iOS.
 - Design notes, numbers, and known limitations: `docs/text-transitions-plan.md`.
 
 Rules for this design:
@@ -178,7 +219,7 @@ Sections (home screen, or deep link `animateabletext://<route>`):
 | Route | Screen | Purpose |
 |---|---|---|
 | `home` | Sections list | |
-| `animated` | Animated text | Everything in one screen. Cards `key` (transitionKey hide/show: props; useAnimatedProps integer + decimals with Malaa's decimals `delay` = integer positions × 40 ms (2a) and without (2b); array key `[isHidden, currency]`; a `delay: 300` node (4); "Roll value", "Roll twice, 120 ms apart" (second change during the delay), "Remount" (reveal of 2 and 4)) and `reveal` (Remount / Mount empty then load / Remount + update at 100 ms; type + delay) use Malaa's `{ type: 'roll', stagger: 40, duration: 300 }`. A settings card (contentTransition `none`/`numeric`/`roll`/`blur`/`fade`, direction, unit `auto`/`word`/`whole`, duration, stagger, roll scope `all`/`numbers`/`changed`, roll min interval, delay, font: System or Malaa's IBM Plex Sans Arabic) applies to every demo: chart scrub (drag, or "Auto scrub"), stress, original slider (drag, or "Auto drag"), balance (Latin + Arabic-Indic), percentage slider with colour (red/grey/green), centred number between boxes (bounds tint + optional Reanimated `LinearTransition` on the row), count-up and stopwatch (every-frame updates), words (Latin + Arabic), multi-line with `numberOfLines`. `transitions` is an alias. Query (for recordings and measurements without touching the screen): `transition`, `direction`, `duration`, `stagger`, `unit`, `scope`, `minInterval`, `delay`, `font`, `only=key,reveal,chart,stress,slider,…` (show just those cards), `autorun=1` (start auto scrub / stress / auto drag, step through the key card, cycle reveal mounts), `reveal`, `revealDelay` (reveal card). |
+| `animated` | Animated text | Everything in one screen. Cards `key` (transitionKey hide/show: props; useAnimatedProps integer + decimals with Malaa's decimals `delay` = integer positions × 40 ms (2a) and without (2b); array key `[isHidden, currency]`; a `delay: 300` node (4); "Roll value", "Roll twice, 120 ms apart" (second change during the delay), "Remount" (reveal of 2 and 4)), `burst` (transitionKey + a 2 s every-frame burst right after show / a reveal: one roll that lands with the control row, then instant swaps; no-key and contentTransition `none` rows) and `reveal` (Remount / Mount empty then load / Remount + update at 100 ms; type + delay) use Malaa's `{ type: 'roll', stagger: 40, duration: 300 }`. A settings card (contentTransition `none`/`numeric`/`roll`/`blur`/`fade`, direction, unit `auto`/`word`/`whole`, duration, stagger, roll scope `all`/`numbers`/`changed`, roll min interval, delay, font: System or Malaa's IBM Plex Sans Arabic) applies to every demo: chart scrub (drag, or "Auto scrub"), stress, original slider (drag, or "Auto drag"), balance (Latin + Arabic-Indic), percentage slider with colour (red/grey/green), centred number between boxes (bounds tint + optional Reanimated `LinearTransition` on the row), count-up and stopwatch (every-frame updates), words (Latin + Arabic), multi-line with `numberOfLines` (truncated ↔ fitting: fade; fitting ↔ fitting: per segment), Malaa's chart Y-axis (`axis`: 37 dp columns of `183.2K`-style labels, Malaa's roll; no `numberOfLines` / `numberOfLines={1}` / `+ adjustsFontSizeToFit`: fitting labels roll, wrapped / truncated / scaled ones fade). `transitions` is an alias. Query (for recordings and measurements without touching the screen): `transition`, `direction`, `duration`, `stagger`, `unit`, `scope`, `minInterval`, `delay`, `font`, `only=key,reveal,empty,pill,axis,chart,stress,slider,…` (show just those cards; `empty`: integer + decimals without a key, decimals `'' ↔ .89` with a delay; `pill`: Malaa's right-anchored RTL pill `[‎₸ 41,735][.96][%29.69]` with transitionKey hide/show (integer `delay: 40`), plain / inside a ScrollView that scrolls during the transition / pill with `LinearTransition`), `autorun=1` (start auto scrub / stress / auto drag, step through the key card, cycle reveal mounts, toggle the pill card every 1.6 s (and scroll its ScrollView 60 ms later), change the axis card's period every 1.6 s, step the multi-line card), `reveal`, `revealDelay` (reveal card). |
 | `parity` | Parity | `<Text>` vs `<AnimateableText>` side by side (27 cases). Query: `page`, `pageSize`, `perturb=1`, `autoAdvanceMs`, `runId`. |
 
 How it is wired:
@@ -211,6 +252,10 @@ adb -s <serial> reverse tcp:8095 tcp:8095
 adb -s <serial> shell am start -a android.intent.action.VIEW -d "'exp+animateable-text-example://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8095'"
 ```
 
+To open a route on an iOS simulator without the "Open in…?" prompt (recordings):
+`xcrun simctl launch --terminate-running-process <udid> com.animateable.text.example -JBInitialRoute 'animateabletext://animated?only=axis&autorun=1'`
+(the dev client reopens its most recent bundle).
+
 Gotchas:
 
 - CocoaPods fails with `Unicode Normalization not appropriate for ASCII-8BIT` unless `LANG`
@@ -236,7 +281,9 @@ Gotchas:
 `example/scripts/parity.mjs` proves AnimateableText renders exactly like `<Text>`.
 
 1. Opens `animateabletext://parity?...&autoAdvanceMs=…&runId=…` once; the app pages through
-   the cases itself (iOS asks "Open in…?" per deep link otherwise).
+   the cases itself. On iOS it relaunches the app with the URL as a launch argument
+   (`-JBInitialRoute`, read through RN's `Settings` in `App.tsx`) because `simctl openurl` makes
+   iOS ask "Open in…?", which nothing can confirm; `--openurl` uses the deep link instead.
 2. For each page the app logs `PARITY_PAGE` / `PARITY_CASE` (rects from `measureInWindow`)
    tagged with the `runId`; the script reads them from the device log.
 3. It screenshots the device, crops both sides of each case, and diffs them with `pixelmatch`
@@ -249,7 +296,9 @@ node scripts/parity.mjs --platform android --device <adb serial>
 node scripts/parity.mjs --platform ios --device <udid> --selftest
 ```
 
-Options: `--pageSize` (default 4), `--dwell` ms per page (default 2500), `--label`, `--out`
+Options: `--pageSize` (default 4), `--dwell` ms per page (default 2500; under heavy host load
+the device log lags and screenshots land on the next page: crops then show different rows,
+"rendered nothing" or a "Refreshing…" banner — raise it, 15000 worked at load ~400), `--label`, `--out`
 (default `example/parity-output/<platform>-<label>`, git-ignored; only `.png` files there are
 deleted between runs).
 
@@ -296,11 +345,19 @@ scripts/test-transition-plan.sh
 ANDROID_HOME=$HOME/Library/Android/sdk scripts/test-transition-plan.sh --android
 ```
 
-iOS compiles `ios/JBTextTransitionPlan.mm` with `tests/ios/TextTransitionPlanTests.mm`, and
+iOS compiles `ios/JBTextTransitionPlan.mm` with `tests/ios/TextTransitionPlanTests.mm`,
+`tests/ios/TextChangeDecisionTests.mm` and `tests/ios/TextFallbackTests.mm`, and
 `cpp/.../TransitionKey.h` with `tests/ios/TransitionKeyTests.mm`, for macOS; Android runs
-`android/src/test/.../TextTransitionPlanTest.kt` and `TransitionKeyTest.kt` through the
+`android/src/test/.../TextTransitionPlanTest.kt`, `TextChangeDecisionTest.kt`,
+`TextFallbackTest.kt` and `TransitionKeyTest.kt` through the
 example's Gradle (`:react-native-animateable-text:testDebugUnitTest`).
-`fixtures/transition-keys.tsv`: key as JSON, canonical string. Both read
+`fixtures/transition-keys.tsv`: key as JSON, canonical string.
+`fixtures/text-change-decisions.tsv` (`tests/ios/TextChangeDecisionTests.mm`,
+`TextChangeDecisionTest.kt`): contentTransition type, key (`-` / `first` / `changed` / `same`),
+state (`rest` / `delay` / `running` / `soon` / `held`), decision.
+`fixtures/text-fallbacks.tsv` (`tests/ios/TextFallbackTests.mm`, `TextFallbackTest.kt`): kind
+(`change` / `reveal`), type[:unit], adjustsFontSizeToFit (0/1), old and new layout
+(`<lines>[t][@scale]`, `t` truncated, `∅` no text), expected (`segments` / `whole`). Both read
 `fixtures/text-transitions.tsv`: mode (or `mode:unit`, `mode:unit:scope`), direction option, old, new, expected direction,
 expected ops (`=kept -removed +inserted`, `␠` for a space, `∅` for empty text; mode `reveal:<type>[:unit]` runs the reveal plan, old text `∅`), expected stagger
 (the stagger index of every removed/inserted op in order, `∅` if none).

@@ -18,6 +18,7 @@
 #import "JBTextTransitionPlan.h"
 #import <React/RCTConversions.h>
 #import <React/RCTFabricComponentsPlugins.h>
+#import <React/RCTMountingTransactionObserving.h>
 
 using namespace facebook::react;
 
@@ -35,6 +36,45 @@ using namespace facebook::react;
 
 using ParagraphConcreteState = ConcreteState<ParagraphState>;
 
+// Whether RN's layout (after processTruncatedAttributedText:) hides part of the text: glyphs
+// past the last line numberOfLines allows (ellipsizeMode 'clip', or a later paragraph), an
+// ellipsis in a line (tail / head / middle truncation), or a line wider than the container
+// (ellipsizeMode 'clip': NSLineBreakByClipping cuts it off at the edge).
+static BOOL JBIsTruncated(NSLayoutManager *layoutManager, NSTextContainer *textContainer)
+{
+  NSRange glyphRange = [layoutManager glyphRangeForTextContainer:textContainer];
+  if (NSMaxRange(glyphRange) < layoutManager.numberOfGlyphs) {
+    return YES;
+  }
+  CGFloat width = textContainer.size.width;
+  __block BOOL truncated = NO;
+  [layoutManager
+      enumerateLineFragmentsForGlyphRange:glyphRange
+                               usingBlock:^(CGRect, CGRect usedRect, NSTextContainer *, NSRange lineRange, BOOL *stop) {
+                                 NSRange truncatedRange =
+                                     [layoutManager truncatedGlyphRangeInLineFragmentForGlyphAtIndex:lineRange.location];
+                                 if ((truncatedRange.location != NSNotFound && truncatedRange.length > 0) ||
+                                     CGRectGetMinX(usedRect) < -0.5 || CGRectGetMaxX(usedRect) > width + 0.5) {
+                                   truncated = YES;
+                                   *stop = YES;
+                                 }
+                               }];
+  return truncated;
+}
+
+// Largest font point size in `string` (0: none).
+static CGFloat JBLargestFontSize(NSAttributedString *string)
+{
+  __block CGFloat size = 0;
+  [string enumerateAttribute:NSFontAttributeName
+                     inRange:NSMakeRange(0, string.length)
+                     options:NSAttributedStringEnumerationLongestEffectiveRangeNotRequired
+                  usingBlock:^(UIFont *font, NSRange, BOOL *) {
+                    size = MAX(size, font.pointSize);
+                  }];
+  return size;
+}
+
 namespace {
 // One set of transition settings: contentTransition's or reveal's.
 struct JBTransitionOptions {
@@ -49,6 +89,17 @@ struct JBTransitionOptions {
   CGFloat delay = 0;
 };
 } // namespace
+
+// Where the text is on screen, ignoring scrolling: the view's origin in the nearest scroll view
+// (converting into a UIScrollView gives content coordinates, whatever its contentOffset), or
+// in the window when there is none. Leaving segments (and ones waiting to leave) stay where they
+// were in that space, whatever moved: the view, its parent or any ancestor (e.g. a pill that
+// shrinks while the text's frame inside it stays the same). Captured before a mount transaction
+// applies anything (mountingTransactionWillMount:), compared when the change is applied
+// (finalizeUpdates:), and followed while a transition runs (mountingTransactionDidMount: and a
+// run loop observer that runs right before Core Animation commits each frame).
+@interface JBAnimatedTextComponentView () <RCTMountingTransactionObserving>
+@end
 
 @implementation JBAnimatedTextComponentView {
   // What is on screen after the last mount transaction.
@@ -89,6 +140,20 @@ struct JBTransitionOptions {
   CGFloat _transitionMinInterval;
   BOOL _hasHeldChange;
   NSUInteger _heldGeneration;
+
+  // The anchor before the current mount transaction (see the class extension above).
+  CGPoint _anchorBeforeMount;
+  __weak UIView *_anchorBeforeMountReference;
+  BOOL _hasAnchorBeforeMount;
+  // The anchor the leaving segments are placed for.
+  CGPoint _trackedAnchor;
+  __weak UIView *_trackedReference;
+  CFRunLoopObserverRef _followObserver;
+}
+
+- (void)dealloc
+{
+  [self stopFollowingAnchor];
 }
 
 + (ComponentDescriptorProvider)componentDescriptorProvider
@@ -143,9 +208,125 @@ struct JBTransitionOptions {
 - (void)didMoveToWindow
 {
   [super didMoveToWindow];
+  _hasAnchorBeforeMount = NO;
   if (_isRevealPending && self.window) {
     [self startReveal];
   }
+}
+
+- (void)didMoveToSuperview
+{
+  [super didMoveToSuperview];
+  // Re-parented (or removed) mid-transaction: the anchor captured before it means nothing now.
+  _hasAnchorBeforeMount = NO;
+}
+
+#pragma mark - Anchor (RCTMountingTransactionObserving)
+
+- (void)mountingTransactionWillMount:(const MountingTransaction &)transaction
+                withSurfaceTelemetry:(const SurfaceTelemetry &)surfaceTelemetry
+{
+  // Called for every transaction of the surface: keep it cheap (one superview walk).
+  [self followAnchor];
+  UIView *reference = [self anchorReference];
+  _hasAnchorBeforeMount = reference != nil;
+  if (reference) {
+    _anchorBeforeMount = [self convertPoint:CGPointZero toView:reference];
+    _anchorBeforeMountReference = reference;
+  }
+}
+
+- (void)mountingTransactionDidMount:(const MountingTransaction &)transaction
+               withSurfaceTelemetry:(const SurfaceTelemetry &)surfaceTelemetry
+{
+  _hasAnchorBeforeMount = NO;
+  // An ancestor updated later in the transaction than this view.
+  [self followAnchor];
+}
+
+// The nearest scroll view, or the window (nil: not in a window).
+- (nullable UIView *)anchorReference
+{
+  UIWindow *window = self.window;
+  if (!window) return nil;
+  for (UIView *view = self.superview; view && view != window; view = view.superview) {
+    if ([view isKindOfClass:UIScrollView.class]) return view;
+  }
+  return window;
+}
+
+// How far the view's origin before this transaction is from its origin now, in the view's
+// coordinates: segments on screen are shifted by it so they don't jump.
+- (CGPoint)viewOffsetForChange
+{
+  UIView *reference = _anchorBeforeMountReference;
+  if (_hasAnchorBeforeMount && reference && reference == [self anchorReference]) {
+    return [self convertPoint:_anchorBeforeMount fromView:reference];
+  }
+  // Not observed before this transaction (just inserted or re-parented): only the view's own
+  // move in its parent is known.
+  return CGPointMake(_committedLayoutMetrics.frame.origin.x - _layoutMetrics.frame.origin.x,
+                     _committedLayoutMetrics.frame.origin.y - _layoutMetrics.frame.origin.y);
+}
+
+// The leaving segments are placed for where the view is now; follow it while a transition runs.
+- (void)trackAnchor
+{
+  UIView *reference = [self anchorReference];
+  _trackedReference = reference;
+  if (reference) _trackedAnchor = [self convertPoint:CGPointZero toView:reference];
+  if (_animator.isRunning && reference) {
+    [self startFollowingAnchor];
+  } else {
+    [self stopFollowingAnchor];
+  }
+}
+
+// Leaving segments stay put while the view or an ancestor moves (layout, transforms, layout
+// animations); kept and arriving ones move with the view.
+- (void)followAnchor
+{
+  if (!_followObserver) return;
+  if (!_animator.isRunning) {
+    [self stopFollowingAnchor];
+    return;
+  }
+  UIView *reference = [self anchorReference];
+  if (!reference || reference != _trackedReference) {
+    // Moved to another scroll view or window: start over from here.
+    [self trackAnchor];
+    return;
+  }
+  CGPoint offset = [self convertPoint:_trackedAnchor fromView:reference];
+  if (std::fabs(offset.x) > 0.001 || std::fabs(offset.y) > 0.001) {
+    [_animator shiftLeavingBy:offset];
+    _trackedAnchor = [self convertPoint:CGPointZero toView:reference];
+  }
+}
+
+- (void)startFollowingAnchor
+{
+  if (_followObserver) return;
+  __weak __typeof(self) weakSelf = self;
+  // Right before Core Animation commits (order 2000000), after this frame's updates (RN mounts,
+  // Reanimated, UIKit), so the segments never lag a frame behind.
+  _followObserver = CFRunLoopObserverCreateWithHandler(
+      kCFAllocatorDefault,
+      kCFRunLoopBeforeWaiting | kCFRunLoopExit,
+      true,
+      1999999,
+      ^(CFRunLoopObserverRef, CFRunLoopActivity) {
+        [weakSelf followAnchor];
+      });
+  CFRunLoopAddObserver(CFRunLoopGetMain(), _followObserver, kCFRunLoopCommonModes);
+}
+
+- (void)stopFollowingAnchor
+{
+  if (!_followObserver) return;
+  CFRunLoopObserverInvalidate(_followObserver);
+  CFRelease(_followObserver);
+  _followObserver = nullptr;
 }
 
 - (void)prepareForRecycle
@@ -184,7 +365,9 @@ struct JBTransitionOptions {
   }
 
   // transitionKey: animate only if the key changed since the last text change (no key: always).
-  BOOL keyAllows = _transitionKey == nil || ![_transitionKey isEqualToString:_keyAtLastTextChange];
+  BOOL animates = [JBTextTransitionPlan changeAnimatesWithMode:_transitionMode
+                                                           key:_transitionKey
+                                               keyAtLastChange:_keyAtLastTextChange];
   _keyAtLastTextChange = _transitionKey;
 
   // The first non-empty text is the reveal's, whatever the key.
@@ -200,20 +383,16 @@ struct JBTransitionOptions {
     return;
   }
 
-  // A change that doesn't animate swaps instantly from rest, but retargets a running
-  // transition: snapping what is on screen would jump.
+  // A change that doesn't animate swaps instantly from rest. While a transition runs it lands
+  // it: re-aims it at the new text and keeps its end, so one animation never turns into a chain.
   BOOL isRunning = _animator.isRunning;
-  JBTransitionOptions options;
-  if (_transitionMode != JBTextTransitionModeNone && (keyAllows || isRunning)) {
-    options = [self contentOptions];
-    // A change that doesn't animate never waits: it retargets at once, or joins the running
-    // transition's start if that is still in its delay.
-    if (!keyAllows) options.delay = 0;
-  } else if (isRunning) {
-    // e.g. a reveal with contentTransition 'none': carry on with the reveal's look.
-    options = _runningOptions;
-    options.delay = 0;
-  } else {
+  JBTextChangeDecision decision =
+      [JBTextTransitionPlan decisionForChangeThatAnimates:animates
+                                                isRunning:isRunning
+                                         isWaitingToStart:_animator.isWaitingToStart
+                                            hasHeldChange:_hasHeldChange
+                                                isTooSoon:[self isTooSoonForNextTransition]];
+  if (decision == JBTextChangeDecisionInstant) {
     return;
   }
   if (!_committedState || UIAccessibilityIsReduceMotionEnabled() || self.window == nil) {
@@ -223,16 +402,36 @@ struct JBTransitionOptions {
     return;
   }
 
-  _changeOptions = options;
-  // The old text sits where the view used to be; express it in the new view's coordinates.
-  CGPoint viewOffset = CGPointMake(
-      _committedLayoutMetrics.frame.origin.x - _layoutMetrics.frame.origin.x,
-      _committedLayoutMetrics.frame.origin.y - _layoutMetrics.frame.origin.y);
-  if ([self shouldHoldChange]) {
+  // The old text sits where the view used to be (relative to the nearest scroll view's content
+  // or the window: an ancestor may have moved); express it in the new view's coordinates.
+  CGPoint viewOffset = [self viewOffsetForChange];
+  if (decision == JBTextChangeDecisionHold) {
+    // A change that may not animate only gets here while an allowed one is held: it becomes part
+    // of it (the held transition runs once, to the latest text).
+    if (animates) _changeOptions = [self contentOptions];
     [self holdChangeWithViewOffset:viewOffset];
-  } else {
+  } else if (animates) {
+    // Start, or Join (the animator keeps the pending start).
+    _changeOptions = [self contentOptions];
     [self startTransitionWithViewOffset:viewOffset];
+  } else {
+    [self landChangeWithViewOffset:viewOffset];
   }
+}
+
+// Land (or Join): re-aim the running transition at the new text with its own look (e.g. the
+// reveal's), keeping its end. Past its delay only what changed is replaced, all at once (the
+// running transition's stagger wave carries on); in its delay it is re-aimed as a whole.
+- (void)landChangeWithViewOffset:(CGPoint)viewOffset
+{
+  JBTransitionOptions options = _runningOptions;
+  options.delay = 0;
+  options.minInterval = 0;
+  if (!_animator.isWaitingToStart) {
+    options.scope = JBTextTransitionScopeChanged;
+    options.stagger = 0;
+  }
+  [self transitionWithOptions:options lands:YES viewOffset:viewOffset];
 }
 
 - (void)scheduleReveal
@@ -263,14 +462,19 @@ struct JBTransitionOptions {
   JBTransitionOptions options = _revealOptions;
   JBTextTransitionMode mode = options.mode;
   JBTextTransitionPlan *plan;
-  if (_paragraphAttributes.adjustsFontSizeToFit || _paragraphAttributes.maximumNumberOfLines > 0) {
-    // Same fallback as a change: truncation and font scaling are whole-text.
+  if ([JBTextTransitionPlan needsWholeTextForMode:mode
+                                             unit:options.unit
+                                         isReveal:YES
+                             adjustsFontSizeToFit:_paragraphAttributes.adjustsFontSizeToFit
+                                        oldLayout:JBTextLayoutSummaryEmpty
+                                        newLayout:to.layoutSummary]) {
+    // Same fallback as a change: truncated or scaled text fades in as a whole.
     plan = [JBTextTransitionPlan wholeTextPlanFromText:@"" toText:to.string];
     mode = JBTextTransitionModeFade;
   } else {
     plan = [JBTextTransitionPlan revealPlanForText:to.string mode:mode direction:options.direction unit:options.unit];
   }
-  [self runPlan:plan mode:mode options:options from:to to:to viewOffset:CGPointZero];
+  [self runPlan:plan mode:mode options:options lands:NO from:to to:to viewOffset:CGPointZero];
   // A change right after mount retargets at once instead of waiting for the reveal.
   _nextTransitionTime = CACurrentMediaTime();
 }
@@ -311,18 +515,23 @@ struct JBTransitionOptions {
 
   JBTextSnapshot *snapshot = [JBTextSnapshot new];
   snapshot.textStorage = textStorage;
+  snapshot.truncated = JBIsTruncated(layoutManager, textContainer);
+  // RN scales the fonts of the text storage (NSTextStorage+FontScaling); the attributed string
+  // keeps the requested ones.
+  snapshot.fontScale = paragraphAttributes.adjustsFontSizeToFit
+      ? JBLargestFontSize(textStorage) / MAX(JBLargestFontSize(attributedString), (CGFloat)FLT_EPSILON)
+      : 1;
   snapshot.textOrigin = CGPointMake(contentFrame.origin.x + viewOffset.x, contentFrame.origin.y + viewOffset.y);
   return snapshot;
 }
 
-// Modes with a minimum interval (roll) don't start a transition for every change: until the
-// last one has landed the change is held back, and one transition to the latest text runs
-// then. The last change is always shown. A transition still in its delay hasn't moved
-// anything yet, so a change then re-aims it instead (keeping its start).
-- (BOOL)shouldHoldChange
+// Modes with a minimum interval (roll) don't start a transition for every allowed change:
+// until the last one has landed the change is held back (JBTextChangeDecisionHold), and one
+// transition to the latest text runs then. The last change is always shown. A transition still
+// in its delay hasn't moved anything yet, so a change then re-aims it instead (Join).
+- (BOOL)isTooSoonForNextTransition
 {
-  return _animator.isRunning && _displayedState && CACurrentMediaTime() < _nextTransitionTime &&
-      !_animator.isWaitingToStart;
+  return _displayedState && CACurrentMediaTime() < _nextTransitionTime;
 }
 
 // contentTransitionMinInterval: < 0 automatic (the transition has landed: its stagger spread
@@ -340,6 +549,7 @@ struct JBTransitionOptions {
 {
   // RN's text view (hidden) already has the new text; the segments keep showing the old one.
   [_animator shiftBy:viewOffset bounds:self.bounds];
+  [self trackAnchor];
   if (_hasHeldChange) {
     return;
   }
@@ -370,7 +580,15 @@ struct JBTransitionOptions {
   [self startTransitionWithViewOffset:CGPointZero];
 }
 
+// An allowed change: contentTransition with its own clock (`_changeOptions`).
 - (void)startTransitionWithViewOffset:(CGPoint)viewOffset
+{
+  if ([self transitionWithOptions:_changeOptions lands:NO viewOffset:viewOffset]) {
+    _nextTransitionTime = _animator.transitionStart + [self minimumInterval];
+  }
+}
+
+- (BOOL)transitionWithOptions:(JBTransitionOptions)options lands:(BOOL)lands viewOffset:(CGPoint)viewOffset
 {
   // A held change transitions from what the segments show, not from the last committed text.
   BOOL fromDisplayed = _hasHeldChange && _displayedState;
@@ -383,16 +601,21 @@ struct JBTransitionOptions {
                           layoutMetrics:_layoutMetrics
                              viewOffset:CGPointZero];
   if (!from || !to) {
-    return;
+    return NO;
   }
 
-  const JBTransitionOptions options = _changeOptions;
   JBTextTransitionMode mode = options.mode;
   JBTextTransitionPlan *plan;
-  BOOL needsWholeText = _paragraphAttributes.adjustsFontSizeToFit || _committedParagraphAttributes.adjustsFontSizeToFit ||
-      _paragraphAttributes.maximumNumberOfLines > 0 ||
-      ([JBTextTransitionPlan isNumericMode:mode] && options.unit != JBTextTransitionUnitWhole &&
-       (from.lineCount > 1 || to.lineCount > 1));
+  // Truncated or scaled text (numberOfLines / adjustsFontSizeToFit), or numeric over several
+  // lines: whole text. Read from RN's layouts of both texts.
+  BOOL needsWholeText = [JBTextTransitionPlan
+      needsWholeTextForMode:mode
+                       unit:options.unit
+                   isReveal:NO
+       adjustsFontSizeToFit:_paragraphAttributes.adjustsFontSizeToFit ||
+       _committedParagraphAttributes.adjustsFontSizeToFit
+                  oldLayout:from.layoutSummary
+                  newLayout:to.layoutSummary];
   if (needsWholeText) {
     plan = [JBTextTransitionPlan wholeTextPlanFromText:from.string toText:to.string];
     mode = JBTextTransitionModeFade;
@@ -404,13 +627,14 @@ struct JBTransitionOptions {
                                          unit:options.unit
                                         scope:options.scope];
   }
-  [self runPlan:plan mode:mode options:options from:from to:to viewOffset:viewOffset];
-  _nextTransitionTime = _animator.transitionStart + [self minimumInterval];
+  [self runPlan:plan mode:mode options:options lands:lands from:from to:to viewOffset:viewOffset];
+  return YES;
 }
 
 - (void)runPlan:(JBTextTransitionPlan *)plan
            mode:(JBTextTransitionMode)mode
         options:(const JBTransitionOptions &)options
+          lands:(BOOL)lands
            from:(JBTextSnapshot *)from
              to:(JBTextSnapshot *)to
      viewOffset:(CGPoint)viewOffset
@@ -420,6 +644,7 @@ struct JBTransitionOptions {
     _animator = [[JBTextTransitionAnimator alloc] initWithParentLayer:self.layer
                                                              onFinish:^{
                                                                [weakSelf paragraphTextView].hidden = NO;
+                                                               [weakSelf stopFollowingAnchor];
                                                              }];
   }
   [self paragraphTextView].hidden = YES;
@@ -431,16 +656,21 @@ struct JBTransitionOptions {
                    duration:options.duration
                     stagger:options.stagger
                       delay:options.delay
+                      lands:lands
                      bounds:self.bounds
                  viewOffset:viewOffset
                       scale:self.traitCollection.displayScale];
-  _runningOptions = options;
-  _changeOptions = options;
+  if (!lands) {
+    // A change that lands keeps the running transition's settings (and its throttle clock).
+    _runningOptions = options;
+    _changeOptions = options;
+  }
   _displayedState = _state;
   _displayedLayoutMetrics = _layoutMetrics;
   _displayedParagraphAttributes = _paragraphAttributes;
   _hasHeldChange = NO;
   _heldGeneration++;
+  [self trackAnchor];
 }
 
 - (void)cancelTransition
@@ -450,6 +680,7 @@ struct JBTransitionOptions {
   _heldGeneration++;
   _displayedState = nullptr;
   [_animator cancel];
+  [self stopFollowingAnchor];
   [self paragraphTextView].hidden = NO;
 }
 

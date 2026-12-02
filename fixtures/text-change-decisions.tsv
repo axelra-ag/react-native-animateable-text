@@ -1,0 +1,52 @@
+# Shared fixtures for what a text change does (iOS JBTextTransitionPlan decisionForChangeThatAnimates:,
+# Android TextChangeDecision.decide). The views act on it: iOS textMayHaveChanged, Android prepareForTextChange + onDraw.
+# Columns (tab-separated): contentTransition type, transitionKey, state, expected decision.
+# transitionKey: - no key; first: a key, no text change before (no previous key); changed: differs from the key at the
+#   previous text change; same: equal to it.
+# state: rest (nothing running); delay (a transition is running and still in its delay); running (running, past its
+#   delay, past its minimum interval); soon (running, within its minimum interval: roll throttle); held (running, a
+#   change is already held back by the throttle).
+# decision: instant (swap now), start (run contentTransition with its own clock: stagger wave, delay; retargets a
+#   running one), hold (keep showing the old text; one transition to the latest text starts when the running one has
+#   landed), join (re-aim the transition still in its delay, keep its start), land (re-aim the running transition,
+#   keep its end; never starts or holds anything).
+roll	-	rest	start
+roll	-	delay	join
+roll	-	running	start
+roll	-	soon	hold
+roll	-	held	hold
+roll	first	rest	start
+roll	first	delay	join
+roll	first	running	start
+roll	first	soon	hold
+roll	first	held	hold
+roll	changed	rest	start
+roll	changed	delay	join
+roll	changed	running	start
+roll	changed	soon	hold
+roll	changed	held	hold
+roll	same	rest	instant
+roll	same	delay	join
+roll	same	running	land
+roll	same	soon	land
+roll	same	held	hold
+none	-	rest	instant
+none	-	delay	join
+none	-	running	land
+none	-	soon	land
+none	-	held	hold
+none	first	rest	instant
+none	first	delay	join
+none	first	running	land
+none	first	soon	land
+none	first	held	hold
+none	changed	rest	instant
+none	changed	delay	join
+none	changed	running	land
+none	changed	soon	land
+none	changed	held	hold
+none	same	rest	instant
+none	same	delay	join
+none	same	running	land
+none	same	soon	land
+none	same	held	hold

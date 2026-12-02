@@ -28,6 +28,11 @@
   return count;
 }
 
+- (JBTextLayoutSummary)layoutSummary
+{
+  return {self.lineCount, _truncated, _fontScale > 0 ? _fontScale : 1};
+}
+
 @end
 
 namespace {
@@ -46,6 +51,10 @@ const int kBlurLevels = 4;
 const NSUInteger kMaxLeavingPerSegment = 2;
 const NSUInteger kMinMaxLeaving = 8;
 const CGFloat kInvisibleOpacity = 0.01;
+// A change that may not animate lands by the running transition's end. With less time left than
+// this, what it re-aims is shown at rest at once (a spring over fewer frames doesn't read as
+// motion; the rest of the text is within a fraction of a percent of rest by then).
+const CGFloat kMinLandWindow = 0.05;
 // Image caches, bounded by bytes. Entries are evicted LRU-ish by NSCache.
 const NSUInteger kSharpCacheBytes = 6 * 1024 * 1024;
 const NSUInteger kBlurCacheBytes = 6 * 1024 * 1024;
@@ -109,6 +118,12 @@ CGFloat springProgress(CGFloat time, CGFloat duration)
 CGFloat totalTimeFor(CGFloat duration)
 {
   return kSettleOmegaTime / omegaFor(duration);
+}
+
+// The duration whose spring settles in `totalTime`.
+CGFloat durationForTotalTime(CGFloat totalTime)
+{
+  return MAX(0.001, totalTime) * 2 * M_PI / kSettleOmegaTime;
 }
 
 // Delay between neighbouring positions, shortened so the whole change fits the spread cap.
@@ -473,6 +488,14 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   /// When the latest transition starts (its change + its delay). Changes that arrive before
   /// then join it: they keep this start instead of delaying it again.
   CFTimeInterval _transitionStart;
+  /// When everything on screen has settled or left (the scheduled finish). Changes that may not
+  /// animate (`lands`) never move it later.
+  CFTimeInterval _endTime;
+  /// Direction of the transition that started the running one; changes that land keep it.
+  CGFloat _direction;
+  /// Segments told to leave by the change being applied (`leave:`); the leaving cap never
+  /// drops below twice that, so one change never loses glyphs that haven't left yet.
+  NSUInteger _leftByThisChange;
 }
 
 + (CGFloat)progressAtTime:(CGFloat)time duration:(CGFloat)duration
@@ -583,6 +606,9 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   segment.minScale = motion.minScale;
   segment.hasBlur = segment.hasBlur && motion.hasBlur();
   segment.isHurrying = NO;
+  // Only arriving segments use a partner.
+  segment.partner = nil;
+  _leftByThisChange += 1;
   if (delay > 0) {
     // Staggered: it keeps doing what it does until its turn.
     [segment leaveAt:now + delay duration:duration now:now];
@@ -592,6 +618,37 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   [_leaving addObject:segment];
 }
 
+/// Re-aims `segment` so that it has settled or left by `deadline` (a change that lands). Returns
+/// NO when it is a leave with no time left: the caller removes it.
+- (BOOL)fit:(JBTextSegment *)segment by:(CFTimeInterval)deadline now:(CFTimeInterval)now
+{
+  if (segment.endTime <= deadline + 0.001) return YES;
+  CFTimeInterval window = deadline - now;
+  if (window < kMinLandWindow) {
+    if (segment.role == JBSegmentRoleLeave || segment.hasPendingLeave) return NO;
+    // At rest at once (an at-rest segment has no animation; its tiny duration keeps the end).
+    [segment startRole:JBSegmentRoleSettle from:Look() at:now duration:durationForTotalTime(0)];
+    return YES;
+  }
+  if (segment.hasPendingLeave && segment.leaveStart > now) {
+    // Still waiting for its turn: keep it if there's time, leave faster.
+    CFTimeInterval leaveStart = deadline - segment.leaveStart >= kMinLandWindow ? segment.leaveStart : now;
+    [segment leaveAt:leaveStart duration:durationForTotalTime(deadline - leaveStart) now:now];
+  } else if (!segment.hasPendingLeave && segment.startTime > now && deadline - segment.startTime >= kMinLandWindow) {
+    // Waiting for its turn: keep its start, settle faster.
+    [segment startRole:segment.role
+                  from:segment.from
+                    at:segment.startTime
+              duration:durationForTotalTime(deadline - segment.startTime)];
+  } else {
+    // From where it is now, over what is left.
+    Look current = [segment lookAt:now];
+    JBSegmentRole role = [segment isLeavingAt:now] ? JBSegmentRoleLeave : segment.role;
+    [segment startRole:role from:current at:now duration:durationForTotalTime(window)];
+  }
+  return YES;
+}
+
 - (void)transitionFrom:(JBTextSnapshot *)from
                     to:(JBTextSnapshot *)to
                   plan:(JBTextTransitionPlan *)plan
@@ -599,20 +656,31 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
               duration:(CGFloat)duration
                stagger:(CGFloat)stagger
                  delay:(CGFloat)delay
+                 lands:(BOOL)lands
                 bounds:(CGRect)bounds
             viewOffset:(CGPoint)viewOffset
                  scale:(CGFloat)scale
 {
   Motion motion = motionForMode(mode);
-  CGFloat direction = plan.direction;
   CFTimeInterval now = CACurrentMediaTime();
-  CGFloat staggerStep = staggerStepFor(stagger, plan.maxStaggerIndex);
-  _lastStaggerSpread = staggerStep * plan.maxStaggerIndex;
+  BOOL isWaitingToStart = _container && now < _transitionStart;
+  // A change that may not animate re-aims the running transition and keeps its end (and its
+  // direction). Past the delay it also starts no new wave: no stagger, no hurry, and each
+  // changed position's glyph takes over the timeline of the one it replaces.
+  BOOL reaims = lands && _container != nil;
+  BOOL landsNow = reaims && !isWaitingToStart;
+  CFTimeInterval deadline = _endTime;
+  CGFloat direction = reaims ? _direction : plan.direction;
+  CGFloat staggerStep = landsNow ? 0 : staggerStepFor(stagger, plan.maxStaggerIndex);
+  if (!reaims) {
+    _direction = direction;
+    _lastStaggerSpread = staggerStep * plan.maxStaggerIndex;
+  }
   CGFloat hurryDuration = MIN(kHurryDuration, duration > 0 ? duration : kDefaultDuration);
   // Every position's schedule (leaving, kept, arriving) counts from `base`: `delay` after the
   // change, or the start of the running transition if it is still waiting for it.
-  CFTimeInterval base = (_container && now < _transitionStart) ? _transitionStart : now + MAX(0, delay);
-  _transitionStart = base;
+  CFTimeInterval base = isWaitingToStart ? _transitionStart : now + (reaims ? 0 : MAX(0, delay));
+  if (!reaims) _transitionStart = base;
   CGFloat baseDelay = base - now;
 
   [CATransaction begin];
@@ -632,6 +700,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   }
   _container.frame = bounds;
 
+  _leftByThisChange = 0;
   // Earlier text that is still leaving hurries out, once: restarting the hurry on every
   // change would keep it on screen forever while changes arrive every frame.
   for (JBTextSegment *segment in [_leaving copy]) {
@@ -642,8 +711,9 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
       continue;
     }
     // A staggered segment whose turn hasn't come is still what its slot shows: it keeps
-    // its schedule, so it leaves when its replacement arrives.
-    if (!segment.isHurrying && [segment isLeavingAt:now]) {
+    // its schedule, so it leaves when its replacement arrives. A change that lands keeps the
+    // running schedule: nothing hurries.
+    if (!landsNow && !segment.isHurrying && [segment isLeavingAt:now]) {
       segment.isHurrying = YES;
       segment.drift = segment.drift * kHurryDriftFactor;
       [segment startRole:JBSegmentRoleLeave from:current at:now duration:hurryDuration];
@@ -727,7 +797,39 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
         CFTimeInterval startTime = base + op.staggerIndex * staggerStep;
         CGFloat segmentDuration = duration;
         JBTextSegment *young = takenOver[@(op.staggerIndex)];
-        if (young) {
+        if (young && landsNow) {
+          // A change that lands replaces the glyph, not the motion: the new one carries on
+          // with the timeline of the one it replaces.
+          Look youngNow = [young lookAt:now];
+          if ([young isWaitingAt:now]) {
+            // Still waiting for its turn: keep its schedule.
+            start = young.from;
+            startTime = young.startTime;
+            segmentDuration = young.duration;
+          } else if (young.endTime - now < kMinLandWindow || isRestLook(youngNow)) {
+            // Landed (or about to): at rest at once, as after the transition.
+            start = Look();
+            startTime = now;
+            segmentDuration = durationForTotalTime(0);
+          } else if (young.from.opacity <= kInvisibleOpacity && std::fabs(young.from.translateX) < 0.01) {
+            // Arriving (straight at its final x): carry on with its rise.
+            start = young.from;
+            startTime = young.startTime;
+            segmentDuration = young.duration;
+          } else {
+            // Moving (a kept segment sliding): from where it is, landing when it would have.
+            start = youngNow;
+            start.translateX += young.restRect.origin.x - segment.restRect.origin.x;
+            start.translateY += young.restRect.origin.y - segment.restRect.origin.y;
+            startTime = now;
+            segmentDuration = durationForTotalTime(young.endTime - now);
+          }
+          JBTextSegment *partner = young.partner;
+          segment.partner = partner;
+          if (partner.hasPendingLeave && partner.leaveStart > MAX(startTime, now)) {
+            [partner leaveAt:MAX(startTime, now) duration:partner.leaveDuration now:now];
+          }
+        } else if (young) {
           // The slot's previous arrival never got to show. Don't push the slot back: carry
           // on with its rise if it has started, otherwise keep its (earlier) start.
           if (young.startTime <= now) {
@@ -759,8 +861,9 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
           BOOL isWaiting = [segment isWaitingAt:now];
           BOOL isYoung = isWaiting || (segment.role == JBSegmentRoleSettle && segment.from.opacity < 0.001 &&
                                        [segment lookAt:now].opacity < motion.takeoverOpacity);
-          if (isYoung && [insertedIndices containsObject:@(op.staggerIndex)]) {
-            // Replaced before it showed: its replacement takes over its timeline.
+          if ((isYoung || landsNow) && [insertedIndices containsObject:@(op.staggerIndex)]) {
+            // Replaced before it showed (or by a change that lands): its replacement takes over
+            // its timeline.
             takenOver[@(op.staggerIndex)] = segment;
             [segment.layer removeFromSuperlayer];
             break;
@@ -811,11 +914,27 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
     }
   }
 
-  // Bound the leaving pile.
-  NSUInteger maxLeaving = MAX(kMinMaxLeaving, kMaxLeavingPerSegment * _current.count);
+  // A change that lands never moves the end: whatever would land later lands by then.
+  if (reaims) {
+    for (JBTextSegment *segment in [_current copy]) {
+      [self fit:segment by:deadline now:now];
+    }
+    for (JBTextSegment *segment in [_leaving copy]) {
+      if (![self fit:segment by:deadline now:now]) {
+        [segment.layer removeFromSuperlayer];
+        [_leaving removeObject:segment];
+      }
+    }
+  }
+
+  // Bound the leaving pile: per position of the longer of the new text and what this change
+  // removes (a text that gets shorter, `SAR 1,234.55 → *****`, removes more segments than the
+  // new text has; a cap from the new text alone cut whole glyphs of the old one at once).
+  NSUInteger maxLeaving = MAX(kMinMaxLeaving, kMaxLeavingPerSegment * MAX(_current.count, _leftByThisChange));
   if (_leaving.count > maxLeaving) {
-    // Drop the most faded first, so what disappears is already (nearly) invisible.
-    [_leaving sortUsingComparator:^NSComparisonResult(JBTextSegment *a, JBTextSegment *b) {
+    // Drop the most faded first, so what disappears is already (nearly) invisible; among
+    // equally faded ones the oldest (stable sort, same as Android).
+    [_leaving sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(JBTextSegment *a, JBTextSegment *b) {
       CGFloat opacityA = [a lookAt:now].opacity;
       CGFloat opacityB = [b lookAt:now].opacity;
       return opacityA < opacityB ? NSOrderedAscending : opacityA > opacityB ? NSOrderedDescending : NSOrderedSame;
@@ -853,8 +972,22 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   [CATransaction commit];
 }
 
+- (void)shiftLeavingBy:(CGPoint)offset
+{
+  if (!_container || _leaving.count == 0 || (std::fabs(offset.x) <= 0.001 && std::fabs(offset.y) <= 0.001)) return;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  for (JBTextSegment *segment in _leaving) {
+    CGPoint position = segment.layer.position;
+    segment.layer.position = CGPointMake(position.x + offset.x, position.y + offset.y);
+    segment.restRect = CGRectOffset(segment.restRect, offset.x, offset.y);
+  }
+  [CATransaction commit];
+}
+
 - (void)scheduleFinishAt:(CFTimeInterval)endTime
 {
+  _endTime = endTime;
   NSUInteger generation = ++_generation;
   CFTimeInterval delay = MAX(0, endTime - CACurrentMediaTime()) + 0.02;
   __weak __typeof(self) weakSelf = self;

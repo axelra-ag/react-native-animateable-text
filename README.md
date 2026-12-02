@@ -150,6 +150,53 @@ const Example: React.FC = () => {
 ```
 
 
+## Text transitions (new architecture)
+
+Text changes can animate natively, without per-frame JS (types and defaults: `src/TextProps.tsx`).
+
+```tsx
+<AnimateableText
+  animatedProps={animatedProps}
+  contentTransition={{ type: 'roll', stagger: 40, duration: 300 }} // 'numeric' | 'roll' | 'blur' | 'fade'
+  reveal="roll" // the first time the view shows non-empty text
+  transitionKey={isHidden}
+/>
+```
+
+- `contentTransition`: how a text change animates (`type`, `duration`, `direction`, `unit`,
+  `stagger`, `scope` and `minInterval` for `roll`, `delay`). Off (`'none'`) by default.
+- `reveal`: how the text appears the first time it is non-empty (`type`, `duration`,
+  `direction`, `unit`, `stagger`, `delay`). Runs once per mounted view.
+- Both fall back to a cross-fade of the whole text when the old or the new text is truncated
+  (`numberOfLines`) or scaled down by `adjustsFontSizeToFit`, and `numeric` / `roll` changes
+  also when either text takes more than one line. A label with `numberOfLines={1}` that fits
+  still rolls.
+
+### `transitionKey`
+
+Like SwiftUI's `.animation(_:value:)`: when set, a text change runs `contentTransition` only if
+the key changed with it. Use it when only some changes should animate, e.g. hiding/showing a
+balance while the chart that drives the same text changes every frame:
+
+```tsx
+const animatedProps = useAnimatedProps(() => ({
+  text: hidden.value ? '*****' : formatAmount(value.value),
+  transitionKey: hidden.value, // set it in the same update as the text
+}));
+```
+
+- The key can be a string, number, boolean, `null`/`undefined` (no key), or an array of those
+  (compared like a React dependency array). Set it with the text: as a prop next to `text`, or
+  returned with `text` from `useAnimatedProps`. A key change without a text change arms the next
+  text change.
+- A change whose key didn't change never starts an animation. With nothing animating it swaps
+  instantly. If a transition (or the `reveal`) is still playing, it is re-aimed at the new text
+  and still **lands when it would have**: only what changed is replaced, glyphs that already
+  landed swap in place, and nothing is held back or restarted. So hide/show then dragging the
+  chart rolls once, then the values swap instantly, however many changes arrive meanwhile.
+- The same applies to every change when `contentTransition` is `'none'` (e.g. while a `reveal`
+  plays).
+
 ## [OMG, why would you build this?](https://www.npmjs.com/package/react-native-reanimated/v/1.4.0#omg-why-would-you-build-this-motivation)
 
 We want to animate numbers based on gestures as fast as possible, for example for charts displaying financial data. Updating native state is too slow and not feasible for a smooth experience. Using `createAnimatedComponent` doesn't allow you to animate the text since the children of Text are separate nodes rather than just props.

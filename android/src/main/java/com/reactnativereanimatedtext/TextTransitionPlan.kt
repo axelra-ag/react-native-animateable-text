@@ -74,6 +74,125 @@ enum class TextTransitionScope {
   }
 }
 
+/**
+ * What a text change does. Decided by the view ([JBAnimatedTextView] `prepareForTextChange` +
+ * `onDraw`); pure so both platforms share fixtures/text-change-decisions.tsv. Mirrors
+ * `JBTextChangeDecision` in ios/JBTextTransitionPlan.h.
+ */
+enum class TextChangeDecision {
+  /** Nothing is running and the change doesn't animate: RN's text swaps at once. */
+  INSTANT,
+  /** Runs contentTransition with its own clock (stagger wave, delay); retargets a running one. */
+  START,
+  /**
+   * Roll throttle: the segments keep showing the old text until the running transition has
+   * landed, then one transition (the held change's, which is allowed) runs to the latest text.
+   */
+  HOLD,
+  /** The running transition is still in its delay: re-aim it at the new text, keep its start. */
+  JOIN,
+  /**
+   * The change may not animate (transitionKey unchanged, or contentTransition 'none') but a
+   * transition is running: re-aim it at the new text and keep its end. Never starts anything.
+   */
+  LAND;
+
+  /** Fixture name: instant, start, hold, join or land. */
+  val fixtureName: String
+    get() = name.lowercase()
+
+  companion object {
+    /**
+     * Whether a text change may animate: contentTransition isn't 'none' and, with a
+     * transitionKey (null: none), the key differs from the key at the previous text change.
+     */
+    fun changeAnimates(mode: TextTransitionMode, key: String?, keyAtLastChange: String?): Boolean =
+        mode != TextTransitionMode.NONE && (key == null || key != keyAtLastChange)
+
+    /**
+     * [isRunning]: a transition (a change or the reveal) is on screen; [isWaitingToStart]: it
+     * is still in its delay; [hasHeldChange]: a change is held back by the roll throttle;
+     * [isTooSoon]: the running transition started less than its minimum interval ago.
+     */
+    fun decide(
+        animates: Boolean,
+        isRunning: Boolean,
+        isWaitingToStart: Boolean,
+        hasHeldChange: Boolean,
+        isTooSoon: Boolean,
+    ): TextChangeDecision =
+        when {
+          !isRunning -> if (animates) START else INSTANT
+          // A held change is an allowed one: whatever follows joins it, and it starts once (to
+          // the latest text) when the running transition has landed.
+          hasHeldChange -> HOLD
+          // Nothing has moved yet: re-aim, keep the start (allowed or not).
+          isWaitingToStart -> JOIN
+          // Not allowed to animate: re-aim the running transition, keep its end. Never held, so
+          // a running transition is never chained into a new one.
+          !animates -> LAND
+          isTooSoon -> HOLD
+          else -> START
+        }
+  }
+}
+
+/**
+ * What RN's own layout did to one text (old or new) of a change. Read from RN's layout by the
+ * view, never computed here. Mirrors `JBTextLayoutSummary` in ios/JBTextTransitionPlan.h.
+ */
+data class TextLayoutSummary(
+    /** Lines on screen. */
+    val lineCount: Int,
+    /** Truncated by numberOfLines (ellipsis, or lines clipped with ellipsizeMode 'clip'). */
+    val truncated: Boolean = false,
+    /** adjustsFontSizeToFit: font size RN used / font size requested. 1: not scaled. */
+    val scale: Double = 1.0,
+) {
+  companion object {
+    /** A text that isn't there (the reveal's old text, an empty old text). */
+    val EMPTY = TextLayoutSummary(0)
+  }
+}
+
+/** When a change cross-fades the whole text. Mirrors `needsWholeTextForMode:` (iOS). */
+object TextTransitionFallback {
+  /**
+   * Whether a change (or, with [isReveal], the reveal) cross-fades the whole text instead of
+   * animating per segment: truncation in the old or the new text; with [adjustsFontSizeToFit],
+   * either text drawn at a scale other than 1; numeric/roll (unit not 'whole') with either text
+   * over more than one line (changes only: multi-line text reveals per segment). Otherwise per
+   * segment, also with numberOfLines / adjustsFontSizeToFit set. Fixtures:
+   * fixtures/text-fallbacks.tsv.
+   */
+  fun wholeText(
+      mode: TextTransitionMode,
+      unit: TextTransitionUnit,
+      isReveal: Boolean,
+      adjustsFontSizeToFit: Boolean,
+      oldLayout: TextLayoutSummary,
+      newLayout: TextLayoutSummary,
+  ): Boolean =
+      when {
+        // Where the ellipsis (or the clip) falls depends on the whole text: segments of a
+        // truncated layout don't line up with the other text's.
+        oldLayout.truncated || newLayout.truncated -> true
+        // A scaled text is drawn at another size than the other one; only unscaled texts (both
+        // at the requested size) animate per segment. iOS's scale is continuous, so "same scale"
+        // would practically never match there; scale 1 means the same on both platforms.
+        adjustsFontSizeToFit && (!isUnscaled(oldLayout.scale) || !isUnscaled(newLayout.scale)) -> true
+        // Numeric slots are aligned on one line.
+        else ->
+            !isReveal &&
+                mode.isNumeric &&
+                unit != TextTransitionUnit.WHOLE &&
+                (oldLayout.lineCount > 1 || newLayout.lineCount > 1)
+      }
+
+  // Scales are ratios of font sizes (Android: whole pixels), so anything this close to 1 is 1.
+  private fun isUnscaled(scale: Double): Boolean = kotlin.math.abs(scale - 1) < 0.001
+}
+
 enum class SegmentChange {
   KEPT,
   REMOVED,

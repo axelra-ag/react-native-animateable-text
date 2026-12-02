@@ -38,7 +38,7 @@ const label = args.label ?? (isSelfTest ? 'selftest' : 'default');
 const outDir = path.resolve(args.out ?? `parity-output/${platform}-${label}`);
 
 if (!['ios', 'android'].includes(platform) || !device) {
-  console.error('Usage: parity.mjs --platform ios|android --device <id> [--pageSize 4] [--label name] [--out dir]');
+  console.error('Usage: parity.mjs --platform ios|android --device <id> [--pageSize 4] [--label name] [--out dir] [--openurl]');
   process.exit(2);
 }
 
@@ -51,7 +51,22 @@ const adb = path.join(process.env.ANDROID_HOME ?? `${process.env.HOME}/Library/A
 
 function openUrl(url) {
   if (platform === 'ios') {
-    execFileSync('xcrun', ['simctl', 'openurl', device, url]);
+    // `simctl openurl` makes iOS ask "Open in…?", which nothing here can confirm. Relaunch the
+    // app with the URL as a launch argument instead (App.tsx reads JBInitialRoute); the dev client
+    // reopens its most recent bundle. --openurl uses a deep link as before.
+    if (args.openurl === 'true') {
+      execFileSync('xcrun', ['simctl', 'openurl', device, url]);
+    } else {
+      execFileSync('xcrun', [
+        'simctl',
+        'launch',
+        '--terminate-running-process',
+        device,
+        args.bundleId ?? 'com.animateable.text.example',
+        '-JBInitialRoute',
+        url,
+      ]);
+    }
   } else {
     execFileSync(adb, ['-s', device, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', `'${url}'`], {
       stdio: 'ignore',
@@ -143,7 +158,8 @@ openUrl(
 );
 
 while (page < pageCount) {
-  const report = await waitForPage(0, page);
+  // The first page may wait for a relaunch and bundle load (iOS).
+  const report = await waitForPage(0, page, page === 0 ? 180000 : 60000);
   if (report.kind === 'PARITY_DONE') break;
   pageCount = report.pageCount;
   await sleep(300);

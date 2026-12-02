@@ -19,7 +19,11 @@ import { colors, GUTTER } from '../ui/theme';
 import { ChartScrubDemo } from './ChartScrubDemo';
 import { formatAmount, formatStopwatch, toArabicDigits } from './formatUtils';
 import { RevealDemo } from './RevealDemo';
+import { KeyBurstDemo } from './KeyBurstDemo';
 import { TransitionKeyDemo } from './TransitionKeyDemo';
+import { EmptyTextDemo } from './EmptyTextDemo';
+import { AxisDemo } from './AxisDemo';
+import { PillDemo } from './PillDemo';
 import {
   DELAYS,
   DIRECTIONS,
@@ -473,13 +477,20 @@ function WordsDemo() {
   );
 }
 
-function MultilineDemo() {
+function MultilineDemo({ autorun = false }: { autorun?: boolean }) {
   const index = useSharedValue(0);
   const animatedProps = useAnimatedProps(() => ({ text: SENTENCES[index.value % SENTENCES.length] }));
+  React.useEffect(() => {
+    if (!autorun) return;
+    const timer = setInterval(() => {
+      index.value += 1;
+    }, 1600);
+    return () => clearInterval(timer);
+  }, [autorun, index]);
   return (
     <DemoCard
       title="Multi-line + numberOfLines={2}"
-      description="Layout and … truncation follow RN's Text. With numberOfLines set, transitions fall back to a whole-text cross-fade."
+      description="Layout and … truncation follow RN's Text. A change whose old or new text is truncated cross-fades the whole text; between texts that fit (Arabic → Short line.) the transition runs per segment."
     >
       <View style={{ minHeight: 48 }}>
         <AnimateableText
@@ -505,8 +516,10 @@ function MultilineDemo() {
  * `params` come from the deep link (animateabletext://animated?transition=roll&only=chart&autorun=1):
  * the settings to start with, `only` (comma-separated: settings, stress, slider, chart, …) to
  * show just those cards (key, reveal, chart, stress, slider, …), and `autorun=1` to start the
- * stress / auto-drag / auto-scrub demos, step through the transitionKey card and cycle the
- * reveal mounts. The reveal card also reads `reveal` (type) and `revealDelay` (ms).
+ * stress / auto-drag / auto-scrub demos, step through the transitionKey card, cycle the
+ * reveal mounts and the burst card (hide, show + burst, reveal + burst), toggle the empty card
+ * ('' ↔ .89, no key), change the axis card's period and step the multi-line card. The reveal card
+ * also reads `reveal` (type) and `revealDelay` (ms).
  * Used for recordings and measurements without touching the screen.
  */
 export function AnimatedTextScreen({ params = {}, onBack }: { params?: Record<string, string>; onBack: () => void }) {
@@ -521,7 +534,11 @@ export function AnimatedTextScreen({ params = {}, onBack }: { params?: Record<st
         <ScrollView contentContainerStyle={{ paddingHorizontal: GUTTER, paddingBottom: 48, gap: 16 }}>
           {shows('settings') ? <SettingsCard settings={settings} onChange={setSettings} /> : null}
           {shows('key') ? <TransitionKeyDemo autorun={autorun} /> : null}
+          {shows('burst') ? <KeyBurstDemo autorun={autorun} /> : null}
+          {shows('empty') ? <EmptyTextDemo autorun={autorun} /> : null}
+          {shows('pill') ? <PillDemo autorun={autorun} /> : null}
           {shows('reveal') ? <RevealDemo autorun={autorun} params={params} /> : null}
+          {shows('axis') ? <AxisDemo autorun={autorun} /> : null}
           {shows('chart') ? <ChartScrubDemo autorun={autorun} /> : null}
           {shows('stress') ? <StressDemo autorun={autorun} /> : null}
           {shows('slider') ? <SliderDemo autorun={autorun} /> : null}
@@ -531,7 +548,7 @@ export function AnimatedTextScreen({ params = {}, onBack }: { params?: Record<st
           {shows('countup') ? <CountUpDemo /> : null}
           {shows('stopwatch') ? <StopwatchDemo /> : null}
           {shows('words') ? <WordsDemo /> : null}
-          {shows('multiline') ? <MultilineDemo /> : null}
+          {shows('multiline') ? <MultilineDemo autorun={autorun} /> : null}
         </ScrollView>
       </View>
     </SettingsProvider>

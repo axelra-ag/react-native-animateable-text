@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { BackHandler, Linking, LogBox } from 'react-native';
+import { BackHandler, Linking, LogBox, Platform, Settings } from 'react-native';
 import { useFonts } from 'expo-font';
 import { AnimatedTextScreen } from './src/animated/AnimatedTextScreen';
 import { IBM_PLEX_FONTS } from './src/animated/settings';
@@ -66,7 +66,11 @@ export default function App() {
 
   React.useEffect(() => {
     Linking.getInitialURL().then((url) => {
-      const initial = parseRoute(url);
+      // iOS: `xcrun simctl launch <udid> com.animateable.text.example -JBInitialRoute '<url>'`
+      // opens a route without a deep link (and its "Open in…?" prompt): launch arguments land in
+      // NSUserDefaults, which Settings reads.
+      const launchRoute = Platform.OS === 'ios' ? Settings.get('JBInitialRoute') : undefined;
+      const initial = parseRoute(url) ?? parseRoute(typeof launchRoute === 'string' ? launchRoute : null);
       if (initial) setRoute(initial);
     });
     const subscription = Linking.addEventListener('url', ({ url }) => {

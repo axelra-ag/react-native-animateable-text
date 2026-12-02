@@ -15,6 +15,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) CGPoint textOrigin;
 @property (nonatomic, readonly) NSString *string;
 @property (nonatomic, readonly) NSUInteger lineCount;
+/// RN truncated the text (numberOfLines: ellipsis, or lines clipped). Set by the view.
+@property (nonatomic, assign) BOOL truncated;
+/// adjustsFontSizeToFit: font size RN used / font size requested (1: not scaled). Set by the view.
+@property (nonatomic, assign) CGFloat fontScale;
+/// Input of the whole-text fallback (`needsWholeTextForMode:`).
+@property (nonatomic, readonly) JBTextLayoutSummary layoutSummary;
 @end
 
 /// Draws text transitions on a layer above RN's (hidden) text. Each segment animates on its
@@ -49,6 +55,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// `delay` (seconds) shifts the whole schedule (leaving, kept and arriving segments); the text
 /// on screen stays as it is meanwhile. While the running transition is still in its delay, a
 /// new one joins it: it keeps that start and ignores its own `delay`.
+///
+/// `lands`: the change may not animate (JBTextChangeDecisionLand / a Join that may not animate).
+/// It re-aims the running transition at `to` and keeps its end: no new clock, no stagger wave,
+/// no hurry; whatever is still moving (or newly needs to) lands by the time the running
+/// transition would have, and the direction stays the running one's. Past the delay, each
+/// changed position's new glyph takes over the timeline of the segment it replaces (at rest if
+/// that one had landed). Requires a running transition.
 - (void)transitionFrom:(JBTextSnapshot *)from
                     to:(JBTextSnapshot *)to
                   plan:(JBTextTransitionPlan *)plan
@@ -56,12 +69,17 @@ NS_ASSUME_NONNULL_BEGIN
               duration:(CGFloat)duration
                stagger:(CGFloat)stagger
                  delay:(CGFloat)delay
+                 lands:(BOOL)lands
                 bounds:(CGRect)bounds
             viewOffset:(CGPoint)viewOffset
                  scale:(CGFloat)scale;
 
 /// Moves everything on screen by `offset` (the view moved under it) without retargeting.
 - (void)shiftBy:(CGPoint)offset bounds:(CGRect)bounds;
+
+/// Moves leaving segments (and ones waiting to leave) only, by `offset`: they stay where they are
+/// on screen while the view or an ancestor moves; kept and arriving ones move with the view.
+- (void)shiftLeavingBy:(CGPoint)offset;
 
 /// Removes everything immediately (no `onFinish`).
 - (void)cancel;

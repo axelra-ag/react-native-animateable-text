@@ -5,8 +5,6 @@ import androidx.annotation.Nullable;
 
 import com.facebook.react.bridge.Dynamic;
 import com.facebook.react.module.annotations.ReactModule;
-import com.facebook.react.uimanager.ReactStylesDiffMap;
-import com.facebook.react.uimanager.StateWrapper;
 import com.facebook.react.uimanager.ThemedReactContext;
 import com.facebook.react.uimanager.annotations.ReactProp;
 import com.facebook.react.views.text.ReactTextView;
@@ -27,19 +25,6 @@ public class JBAnimatedTextViewManager extends ReactTextViewManager {
   @Override
   public ReactTextView createViewInstance(@NonNull ThemedReactContext context) {
     return new JBAnimatedTextView(context);
-  }
-
-  @Nullable
-  @Override
-  public Object updateState(
-      @NonNull ReactTextView view, @NonNull ReactStylesDiffMap props, @NonNull StateWrapper stateWrapper) {
-    if (view instanceof JBAnimatedTextView) {
-      JBAnimatedTextView animatedView = (JBAnimatedTextView) view;
-      animatedView.setFontSizeAdjustedToFit(
-          props.hasKey("adjustsFontSizeToFit") && props.getBoolean("adjustsFontSizeToFit", false));
-      animatedView.setMaxLineCount(props.hasKey("numberOfLines") ? props.getInt("numberOfLines", 0) : 0);
-    }
-    return super.updateState(view, props, stateWrapper);
   }
 
   @Override

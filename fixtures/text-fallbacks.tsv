@@ -1,0 +1,56 @@
+# Shared fixtures for when a change (or the reveal) cross-fades the whole text instead of animating per segment
+# (iOS JBTextTransitionPlan needsWholeTextForMode:, Android TextTransitionFallback.wholeText). The views read the
+# inputs from RN's own layout: iOS JBTextSnapshot (RN's text storage), Android the old (captured) and new Layout.
+# Columns (tab-separated): kind (change / reveal), contentTransition (or reveal) type or type:unit,
+#   adjustsFontSizeToFit (0 / 1), old text's layout, new text's layout, expected (segments / whole).
+# Layout: <lines>[t][@scale]: lines on screen, t: truncated (ellipsis or clipped by numberOfLines), scale: font size
+#   RN used / requested (adjustsFontSizeToFit; default 1). ∅: no old text (reveal).
+# numberOfLines itself is not an input: a text that fits within it animates like one without it.
+# Fits (numberOfLines={1} on a short label): per segment.
+change	roll	0	1	1	segments
+change	numeric	0	1	1	segments
+change	blur	0	1	1	segments
+change	fade	0	1	1	segments
+# Truncated in the old or the new text: whole.
+change	roll	0	1t	1	whole
+change	roll	0	1	1t	whole
+change	roll	0	1t	1t	whole
+change	blur	0	2t	2	whole
+change	fade	0	2	2t	whole
+change	roll:whole	0	1t	1	whole
+change	blur:word	0	1	1t	whole
+# Numeric over more than one line: whole (unit whole excepted). Other types: per segment.
+change	roll	0	2	1	whole
+change	roll	0	1	2	whole
+change	numeric	0	2	2	whole
+change	roll:whole	0	2	2	segments
+change	numeric:whole	0	1	3	segments
+change	blur	0	2	2	segments
+change	fade	0	3	2	segments
+change	roll:word	0	2	2	whole
+# Empty old or new text.
+change	roll	0	0	1	segments
+change	roll	0	1	0	segments
+change	roll	0	0	1t	whole
+# adjustsFontSizeToFit: per segment only when neither text is scaled.
+change	roll	1	1	1	segments
+change	roll	1	1@0.8	1	whole
+change	roll	1	1	1@0.8	whole
+change	roll	1	1@0.8	1@0.8	whole
+change	roll	1	1@0.9995	1	segments
+change	roll	1	1@1.2	1	whole
+change	blur	1	2	2	segments
+change	blur	1	1t@0.5	1@0.5	whole
+change	roll	1	1t	1	whole
+change	roll	1	2	1	whole
+# Scale is only read with adjustsFontSizeToFit.
+change	roll	0	1@0.8	1	segments
+# Reveal: old text ∅; multi-line text reveals per segment.
+reveal	roll	0	∅	1	segments
+reveal	roll	0	∅	2	segments
+reveal	numeric	0	∅	3	segments
+reveal	roll	0	∅	1t	whole
+reveal	fade	0	∅	3t	whole
+reveal	blur	1	∅	1	segments
+reveal	blur	1	∅	1@0.7	whole
+reveal	roll:whole	1	∅	1t@0.6	whole

@@ -86,6 +86,16 @@ internal object TextTransitionTiming {
 
   fun totalTime(duration: Double): Double = SETTLE_OMEGA_TIME / omega(duration)
 
+  /** The duration whose spring settles in [totalTime] (seconds). */
+  fun durationForTotalTime(totalTime: Double): Double = max(0.001, totalTime) * 2 * PI / SETTLE_OMEGA_TIME
+
+  /**
+   * A change that may not animate lands by the running transition's end. With less time left
+   * than this, what it re-aims is shown at rest at once (a spring over fewer frames doesn't read
+   * as motion; the rest of the text is within a fraction of a percent of rest by then).
+   */
+  const val MIN_LAND_WINDOW_MS = 50L
+
   private fun clamp01(value: Float) = min(1f, max(0f, value))
 
   /** From wherever it is: drift by [drift], shrink to [minScale], fade out, blur in. */
