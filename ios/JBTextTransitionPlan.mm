@@ -140,6 +140,17 @@ bool containsDigit(NSString *text)
   return false;
 }
 
+// Digits and what goes with them (separators, sign, currency, percent), no letters.
+bool isNumber(NSString *text)
+{
+  NSCharacterSet *letters = NSCharacterSet.letterCharacterSet, *marks = NSCharacterSet.nonBaseCharacterSet;
+  for (NSUInteger i = 0; i < text.length; i++) {
+    unichar c = [text characterAtIndex:i];
+    if ([letters characterIsMember:c] && ![marks characterIsMember:c]) return false;
+  }
+  return containsDigit(text);
+}
+
 // Shared non-digit prefix and suffix (labels like "SAR ", "%", " ر.س") stay put;
 // the rest is aligned from the trailing end so units stay over units.
 // The slots are the same for every scope. Changed: a slot whose segment did not change is
@@ -235,7 +246,8 @@ const size_t kMaxLcsSegments = 400;
 
 // Positions in logical order: a Kept op is one position; a run of Removed ops followed by
 // Inserted ops shares positions, aligned at the run's trailing end when more were removed
-// (numeric slots) and at its start otherwise. Indices count from the first changed position.
+// (numeric slots) and at its start otherwise. Indices count from the first changed position. A run
+// of Kept ops shares its first position.
 NSInteger assignStaggerIndices(NSArray<JBTextTransitionOp *> *ops)
 {
   NSInteger position = 0;
@@ -243,8 +255,8 @@ NSInteger assignStaggerIndices(NSArray<JBTextTransitionOp *> *ops)
   NSUInteger i = 0;
   while (i < ops.count) {
     if (ops[i].change == JBTextSegmentChangeKept) {
-      position++;
-      i++;
+      NSInteger runPosition = firstChanged < 0 ? 0 : position - firstChanged;
+      for (; i < ops.count && ops[i].change == JBTextSegmentChangeKept; i++, position++) ops[i].staggerIndex = runPosition;
       continue;
     }
     NSUInteger runStart = i;
@@ -262,7 +274,9 @@ NSInteger assignStaggerIndices(NSArray<JBTextTransitionOp *> *ops)
     position += MAX(removed, inserted);
   }
   NSInteger maxIndex = 0;
-  for (JBTextTransitionOp *op in ops) maxIndex = MAX(maxIndex, op.staggerIndex);
+  for (JBTextTransitionOp *op in ops) {
+    if (op.change != JBTextSegmentChangeKept) maxIndex = MAX(maxIndex, op.staggerIndex);
+  }
   return maxIndex;
 }
 
@@ -360,23 +374,6 @@ static BOOL JBIsUnscaled(CGFloat scale)
       (oldLayout.lineCount > 1 || newLayout.lineCount > 1);
 }
 
-+ (NSString *)nameOfDecision:(JBTextChangeDecision)decision
-{
-  switch (decision) {
-    case JBTextChangeDecisionInstant:
-      return @"instant";
-    case JBTextChangeDecisionStart:
-      return @"start";
-    case JBTextChangeDecisionHold:
-      return @"hold";
-    case JBTextChangeDecisionJoin:
-      return @"join";
-    case JBTextChangeDecisionLand:
-      return @"land";
-  }
-  return @"?";
-}
-
 + (instancetype)planFromText:(NSString *)oldText
                       toText:(NSString *)newText
                         mode:(JBTextTransitionMode)mode
@@ -391,7 +388,8 @@ static BOOL JBIsUnscaled(CGFloat scale)
     JBTextTransitionPlan *plan = [self wholeTextPlanFromText:oldText toText:newText];
     return [[self alloc] initWithOps:plan.ops direction:resolvedDirection];
   }
-  if ([self isNumericMode:mode]) {
+  // Blur and fade: numbers keep their digits by place too, other texts the longest common part.
+  if ([self isNumericMode:mode] || (isNumber(oldText) && isNumber(newText))) {
     return [[self alloc] initWithOps:numericOps(oldSegments, newSegments,
                                              mode == JBTextTransitionModeRoll ? scope : JBTextTransitionScopeChanged)
                            direction:resolvedDirection];
@@ -422,28 +420,6 @@ static BOOL JBIsUnscaled(CGFloat scale)
   if (oldText.length > 0) add(ops, JBTextSegmentChangeRemoved, NSMakeRange(0, oldText.length), JBNoRange);
   if (newText.length > 0) add(ops, JBTextSegmentChangeInserted, JBNoRange, NSMakeRange(0, newText.length));
   return [[self alloc] initWithOps:ops direction:1];
-}
-
-- (NSString *)fixtureDescriptionWithOldText:(NSString *)oldText newText:(NSString *)newText
-{
-  NSMutableArray<NSString *> *tokens = [NSMutableArray array];
-  for (JBTextTransitionOp *op in _ops) {
-    NSString *segment = op.change == JBTextSegmentChangeInserted ? [newText substringWithRange:op.newRange]
-                                                                  : [oldText substringWithRange:op.oldRange];
-    NSString *prefix = op.change == JBTextSegmentChangeKept ? @"=" : op.change == JBTextSegmentChangeRemoved ? @"-" : @"+";
-    [tokens addObject:[prefix stringByAppendingString:[segment stringByReplacingOccurrencesOfString:@" "
-                                                                                          withString:@"␠"]]];
-  }
-  return [tokens componentsJoinedByString:@" "];
-}
-
-- (NSString *)staggerFixtureDescription
-{
-  NSMutableArray<NSString *> *tokens = [NSMutableArray array];
-  for (JBTextTransitionOp *op in _ops) {
-    if (op.change != JBTextSegmentChangeKept) [tokens addObject:[NSString stringWithFormat:@"%ld", (long)op.staggerIndex]];
-  }
-  return tokens.count > 0 ? [tokens componentsJoinedByString:@" "] : @"∅";
 }
 
 @end

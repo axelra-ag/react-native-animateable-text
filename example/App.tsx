@@ -3,6 +3,7 @@ import { BackHandler, Linking, LogBox, Platform, Settings } from 'react-native';
 import { useFonts } from 'expo-font';
 import { AnimatedTextScreen } from './src/animated/AnimatedTextScreen';
 import { IBM_PLEX_FONTS } from './src/animated/settings';
+import { BenchScreen } from './src/bench/BenchScreen';
 import { HomeScreen } from './src/home/HomeScreen';
 import { ParityScreen } from './src/parity/ParityScreen';
 import { PlainScrollScreen } from './src/plain/PlainScrollScreen';
@@ -13,6 +14,7 @@ type Route =
   | { screen: 'home' }
   | { screen: 'animated'; params: Record<string, string>; requestId: number }
   | { screen: 'plain' }
+  | { screen: 'bench'; params: Record<string, string> }
   | {
       screen: 'parity';
       page: number;
@@ -40,6 +42,7 @@ const parityRoute = (params: Record<string, string> = {}): Route => ({
 // animateabletext://animated?only=key&autorun=1
 // animateabletext://animated?only=reveal&reveal=roll&revealDelay=300&autorun=1
 // animateabletext://plain
+// animateabletext://bench?kind=toggle&count=100&transition=roll
 // animateabletext://parity?page=0&pageSize=4&perturb=1&autoAdvanceMs=2500&runId=abc
 function parseRoute(url: string | null): Route | null {
   if (!url) return null;
@@ -54,6 +57,7 @@ function parseRoute(url: string | null): Route | null {
   if (match[1] === 'parity') return parityRoute(params);
   if (match[1] === 'animated') return { screen: 'animated', params, requestId: Date.now() };
   if (match[1] === 'plain') return { screen: 'plain' };
+  if (match[1] === 'bench') return { screen: 'bench', params };
   // Content transitions used to be their own section.
   if (match[1] === 'transitions') return { screen: 'animated', params, requestId: Date.now() };
   if (match[1] === 'home') return HOME;
@@ -107,6 +111,9 @@ export default function App() {
   }
   if (route.screen === 'animated') {
     return <AnimatedTextScreen key={route.requestId} params={route.params} onBack={goHome} />;
+  }
+  if (route.screen === 'bench') {
+    return <BenchScreen params={route.params} />;
   }
   if (route.screen === 'plain') {
     return <PlainScrollScreen onBack={goHome} />;

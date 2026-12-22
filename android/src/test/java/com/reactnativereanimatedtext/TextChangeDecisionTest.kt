@@ -28,7 +28,8 @@ class TextChangeDecisionTest {
                   isWaitingToStart = state == "delay",
                   hasHeldChange = state == "held",
                   isTooSoon = state == "soon" || state == "held")
-              .fixtureName
+              .name
+              .lowercase()
       total++
       if (actual != columns[3]) failures.add("$line\n  expected: ${columns[3]}\n  actual:   $actual")
     }

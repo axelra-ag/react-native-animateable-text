@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { ScrollView, Text, View } from 'react-native';
-import AnimateableText, { type ContentTransition } from 'react-native-animateable-text';
+import AnimateableText from 'react-native-animateable-text';
 import Animated, { LinearTransition } from 'react-native-reanimated';
 import { Button } from '../ui/Button';
 import { DemoCard } from '../ui/DemoCard';
@@ -12,8 +12,8 @@ const INTEGER = '‎₸ 41,735';
 const DECIMALS = '.96';
 const MASK = '*****';
 const PERCENT = '%29.69';
-const INTEGER_TRANSITION: ContentTransition = { type: 'roll', stagger: 40, duration: 300, delay: 40 };
-const DECIMAL_TRANSITION: ContentTransition = { type: 'roll', stagger: 40, duration: 300, delay: 0 };
+const INTEGER_TRANSITION = { type: 'roll', stagger: 40, duration: 300, delay: 40 } as const;
+const DECIMAL_TRANSITION = { type: 'roll', stagger: 40, duration: 300, delay: 0 } as const;
 
 /** Hide/show period for `autorun=1`; the inner ScrollView scrolls during each transition. */
 const STEP_MS = 1600;
@@ -25,7 +25,8 @@ const SCROLL_BY = 36;
  * node in it) moves right although the integer's frame inside the pill stays the same. The old
  * digits must stay where they are on screen while they wait (delay) and leave, never over
  * `%29.69`. Row 2 is inside a ScrollView that scrolls during the transition: the glyphs scroll with
- * the content. Row 3's pill animates its frame (Reanimated LinearTransition).
+ * the content. Row 3's pill animates its frame (Reanimated LinearTransition). Row 4 is anchored to
+ * the left: `%29.69` and the pill's right edge glide with the roll.
  */
 export function PillDemo({ autorun = false }: { autorun?: boolean }) {
   const [isHidden, setIsHidden] = React.useState(false);
@@ -64,19 +65,30 @@ export function PillDemo({ autorun = false }: { autorun?: boolean }) {
       </ScrollView>
       <Label>3 · pill with LinearTransition</Label>
       <PillRow isHidden={isHidden} animatesLayout />
+      <Label>4 · left-anchored, neighbours: 'glide' (iOS)</Label>
+      <PillRow isHidden={isHidden} glides />
       <Button title={isHidden ? 'Show' : 'Hide'} onPress={toggle} />
     </DemoCard>
   );
 }
 
-function PillRow({ isHidden, animatesLayout = false }: { isHidden: boolean; animatesLayout?: boolean }) {
+function PillRow({
+  isHidden,
+  animatesLayout = false,
+  glides = false,
+}: {
+  isHidden: boolean;
+  animatesLayout?: boolean;
+  glides?: boolean;
+}) {
   const font = useFont(700);
   const integerStyle = [font, { fontSize: 22, color: colors.text, fontVariant: ['tabular-nums' as const] }];
   const decimalStyle = [font, { fontSize: 15, color: colors.muted }];
+  const neighbours = glides ? 'glide' : 'jump';
   const pillStyle = {
     // RTL: the column's flex-start is the right edge; row-reverse lays the children out left to right.
     alignSelf: 'flex-start' as const,
-    flexDirection: 'row-reverse' as const,
+    flexDirection: glides ? ('row' as const) : ('row-reverse' as const),
     alignItems: 'baseline' as const,
     paddingHorizontal: 14,
     paddingVertical: 6,
@@ -92,19 +104,20 @@ function PillRow({ isHidden, animatesLayout = false }: { isHidden: boolean; anim
         style={integerStyle}
         text={isHidden ? MASK : INTEGER}
         transitionKey={isHidden}
-        contentTransition={INTEGER_TRANSITION}
+        contentTransition={{ ...INTEGER_TRANSITION, neighbours }}
       />
       <AnimateableText
         style={decimalStyle}
         text={isHidden ? '' : DECIMALS}
         transitionKey={isHidden}
-        contentTransition={DECIMAL_TRANSITION}
+        contentTransition={{ ...DECIMAL_TRANSITION, neighbours }}
+        changeKey={isHidden}
       />
       <Text style={[font, { fontSize: 15, color: colors.positive, marginLeft: 8 }]}>{PERCENT}</Text>
     </>
   );
   return (
-    <View style={{ direction: 'rtl', alignItems: 'flex-start' }}>
+    <View style={{ direction: glides ? 'ltr' : 'rtl', alignItems: 'flex-start' }}>
       {animatesLayout ? (
         <Animated.View layout={LinearTransition.duration(300)} style={pillStyle}>
           {children}

@@ -1,5 +1,6 @@
 /*
- * Custom -> used only for codegen
+ * Custom: read by codegen only (native props, CParagraphProps). The JS component registers
+ * itself in AnimateableText.tsx.
  */
 
 import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';
@@ -19,8 +20,12 @@ interface NativeProps extends ViewProps {
   contentTransitionScope?: WithDefault<string, 'all'>;
   contentTransitionMinInterval?: WithDefault<Float, -1>;
   contentTransitionDelay?: WithDefault<Float, 0>;
+  // iOS only.
+  contentTransitionNeighbours?: WithDefault<string, 'jump'>;
   // Also a number, boolean or array of those at runtime; normalised natively.
   transitionKey?: string;
+  // iOS only. Same values as transitionKey.
+  changeKey?: string;
   revealType?: WithDefault<string, 'none'>;
   revealDuration?: WithDefault<Float, 0>;
   revealDirection?: WithDefault<string, 'up'>;

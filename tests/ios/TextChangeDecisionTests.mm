@@ -4,6 +4,23 @@
 #import <Foundation/Foundation.h>
 #import "JBTextTransitionPlan.h"
 
+static NSString *nameOfDecision(JBTextChangeDecision decision)
+{
+  switch (decision) {
+    case JBTextChangeDecisionInstant:
+      return @"instant";
+    case JBTextChangeDecisionStart:
+      return @"start";
+    case JBTextChangeDecisionHold:
+      return @"hold";
+    case JBTextChangeDecisionJoin:
+      return @"join";
+    case JBTextChangeDecisionLand:
+      return @"land";
+  }
+  return @"?";
+}
+
 int main(int argc, const char *argv[])
 {
   @autoreleasepool {
@@ -29,7 +46,7 @@ int main(int argc, const char *argv[])
                                                 hasHeldChange:[state isEqualToString:@"held"]
                                                     isTooSoon:[state isEqualToString:@"soon"] ||
                                                     [state isEqualToString:@"held"]];
-      NSString *actual = [JBTextTransitionPlan nameOfDecision:decision];
+      NSString *actual = nameOfDecision(decision);
       total++;
       if (![actual isEqualToString:columns[3]]) {
         failures++;

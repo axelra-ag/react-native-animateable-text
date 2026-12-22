@@ -1,11 +1,13 @@
 # Shared fixtures for the text transition plan (iOS JBTextTransitionPlan, Android TextTransitionPlan).
-# Columns (tab-separated): mode[:unit[:scope]], direction option, old text, new text, expected direction (up|down), expected ops, expected stagger.
+# Columns (tab-separated): mode[:unit[:scope]], direction option, old text, new text, expected direction (up|down), expected ops, expected stagger[, expected kept].
 # Unit is auto (default), word or whole. Scope (roll only) is all (default), numbers or changed.
 # Ops in logical order: =kept -removed +inserted. A space inside a segment is written as ␠. Empty text is written as ∅.
 # Stagger: the stagger index of every -removed/+inserted op in order (∅ when nothing changed): its position in logical
 # order counted from the first changed position. A removed segment and the one replacing it share a position.
+# Kept (optional): the position of every =kept op in order: the first one of its run (0 before the first change).
 # roll uses numeric's slots; scope all replaces every segment, numbers everything but a shared non-digit
 # prefix/suffix, changed only what changed. JS sends direction "up" for it unless told otherwise.
+# blur and fade use numeric's slots too when both texts are numbers (digits, no letters).
 # reveal:<type>[:unit] is the reveal plan (revealPlanForText / TextTransitionPlan.reveal): old text is always ∅,
 # every segment is inserted, stagger counts from the first segment. Direction is up or down; anything else is up.
 numeric	auto	1,204.50	1,205.00	up	=1 =, =2 =0 -4 +5 =. -5 +0 =0	0 0 2 2
@@ -67,3 +69,14 @@ reveal:fade:word	up	∅	Hello there	up	+Hello +␠ +there	0 1 2
 reveal:roll:word	up	∅	SAR 1,204.50	up	+SAR +␠ +1,204.50	0 1 2
 reveal:numeric:whole	down	∅	SAR 9.50	down	+SAR␠9.50	0
 reveal:blur	up	∅	a👨‍👩‍👧b	up	+a +👨‍👩‍👧 +b	0 1 2
+roll:auto:changed	up	64,000	0	up	-6 -4 -, -0 -0 =0	0 1 2 3 4	5
+roll:auto:changed	up	1,500	500	up	-1 -, =5 =0 =0	0 1	2 2 2
+roll:auto:changed	up	0	64,000	up	+6 +4 +, +0 +0 =0	0 1 2 3 4	5
+roll:auto:changed	up	SAR 64,000	SAR 0	up	=S =A =R =␠ -6 -4 -, -0 -0 =0	0 1 2 3 4	0 0 0 0 5
+roll:auto:changed	up	1,234.50	1,334.51	up	=1 =, -2 +3 =3 =4 =. =5 -0 +1	0 0 5 5	0 0 1 1 1 1
+blur	auto	43,000	0	down	-4 -3 -, -0 -0 =0	0 1 2 3 4	5
+blur	auto	0	43,000	up	+4 +3 +, +0 +0 =0	0 1 2 3 4	5
+blur	auto	35,000	43,000	up	-3 +4 -5 +3 =, =0 =0 =0	0 0 1 1	2 2 2 2
+fade	auto	-5.5%	12.5%	up	-- +1 -5 +2 =. =5 =%	0 0 1 1	2 2 2
+blur	auto	٣٥٬٠٠٠	٤٣٬٠٠٠	up	-٣ +٤ -٥ +٣ =٬ =٠ =٠ =٠	0 0 1 1	2 2 2 2
+blur	auto	SAR 43,000	SAR 0	down	=S =A =R =␠ -4 -3 -, =0 -0 -0	0 1 2 4 5	0 0 0 0 3

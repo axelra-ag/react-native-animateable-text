@@ -4,172 +4,61 @@
 
 #import "JBTextTransitionAnimator.h"
 
-#import <Accelerate/Accelerate.h>
+#import "JBTextTransitionTiming.h"
 
-#include <cmath>
+#include <algorithm>
+#include <array>
+#include <map>
+#include <vector>
 
-@implementation JBTextSnapshot
-
-- (NSString *)string
-{
-  return _textStorage.string;
-}
-
-- (NSUInteger)lineCount
-{
-  NSLayoutManager *layoutManager = _textStorage.layoutManagers.firstObject;
-  NSTextContainer *textContainer = layoutManager.textContainers.firstObject;
-  NSRange glyphRange = [layoutManager glyphRangeForTextContainer:textContainer];
-  __block NSUInteger count = 0;
-  [layoutManager enumerateLineFragmentsForGlyphRange:glyphRange
-                                          usingBlock:^(CGRect, CGRect, NSTextContainer *, NSRange, BOOL *) {
-                                            count++;
-                                          }];
-  return count;
-}
-
-- (JBTextLayoutSummary)layoutSummary
-{
-  return {self.lineCount, _truncated, _fontScale > 0 ? _fontScale : 1};
-}
-
-@end
+using namespace jbtext;
 
 namespace {
 
-// Keep in sync with android/.../TextTransitionTiming.kt.
-const CGFloat kDefaultDuration = 0.5;
-const CGFloat kSettleOmegaTime = 9.23; // (1 + x) e^-x < 0.001
-const CGFloat kHurryDuration = 0.15; // segments already leaving when a new change arrives
-const CGFloat kHurryDriftFactor = 0.25;
-// The delays of a staggered change never add up to more than this, however long the text.
-const CGFloat kMaxStaggerSpread = 0.3;
-const CGFloat kFramesPerSecond = 60;
-const int kBlurLevels = 4;
+const CGFloat kSamplesPerSecond = 120;
 // Leaving segments a text keeps at most; the oldest go first. Bounds work and memory when
 // changes arrive every frame (scrubbing).
 const NSUInteger kMaxLeavingPerSegment = 2;
 const NSUInteger kMinMaxLeaving = 8;
 const CGFloat kInvisibleOpacity = 0.01;
-// A change that may not animate lands by the running transition's end. With less time left than
-// this, what it re-aims is shown at rest at once (a spring over fewer frames doesn't read as
-// motion; the rest of the text is within a fraction of a percent of rest by then).
-const CGFloat kMinLandWindow = 0.05;
-// Image caches, bounded by bytes. Entries are evicted LRU-ish by NSCache.
-const NSUInteger kSharpCacheBytes = 6 * 1024 * 1024;
-const NSUInteger kBlurCacheBytes = 6 * 1024 * 1024;
-
-struct Look {
-  CGFloat translateX = 0;
-  CGFloat translateY = 0;
-  CGFloat scale = 1;
-  CGFloat opacity = 1;
-  CGFloat blur = 0; // 0…1 of the segment's maximum blur
-};
-
-// Keep in sync with SegmentMotion in android/.../TextTransitionTiming.kt.
-struct Motion {
-  CGFloat offsetFactor; // of the line height
-  CGFloat minScale;
-  CGFloat blurScale; // of the maximum blur; 0: no blur
-  // An arriving segment that is replaced while still fainter than this hands its timeline to
-  // its replacement instead of leaving, so values that change every frame still get to show.
-  CGFloat takeoverOpacity;
-  // How long a segment needs to (nearly) settle, of the duration; 0: no minimum interval.
-  // With one, a change that arrives before the previous transition has landed (stagger
-  // spread + this) is held back and the latest one is shown when it has.
-  CGFloat minIntervalFactor;
-
-  bool hasBlur() const { return blurScale > 0; }
-};
-
-Motion motionForMode(JBTextTransitionMode mode)
-{
-  switch (mode) {
-    case JBTextTransitionModeNumeric:
-      return {0.5, 0.7, 1, 0, 0};
-    case JBTextTransitionModeRoll:
-      // 0.25 × line height ≈ 0.3 em. 0.65 × duration: a segment is ~90% settled.
-      return {0.25, 1, 0.2, 0.9, 0.65};
-    case JBTextTransitionModeBlur:
-      return {0, 1, 1, 0, 0};
-    default:
-      return {0, 1, 0, 0, 0};
-  }
-}
-
-CGFloat clamp01(CGFloat value)
-{
-  return MIN(1, MAX(0, value));
-}
-
-CGFloat omegaFor(CGFloat duration)
-{
-  return 2 * M_PI / (duration > 0 ? duration : kDefaultDuration);
-}
-
-CGFloat springProgress(CGFloat time, CGFloat duration)
-{
-  if (time <= 0) return 0;
-  CGFloat omegaTime = omegaFor(duration) * time;
-  return 1 - (1 + omegaTime) * std::exp(-omegaTime);
-}
-
-CGFloat totalTimeFor(CGFloat duration)
-{
-  return kSettleOmegaTime / omegaFor(duration);
-}
-
-// The duration whose spring settles in `totalTime`.
-CGFloat durationForTotalTime(CGFloat totalTime)
-{
-  return MAX(0.001, totalTime) * 2 * M_PI / kSettleOmegaTime;
-}
-
-// Delay between neighbouring positions, shortened so the whole change fits the spread cap.
-CGFloat staggerStepFor(CGFloat stagger, NSInteger maxIndex)
-{
-  if (stagger <= 0 || maxIndex <= 0) return 0;
-  return MIN(stagger, kMaxStaggerSpread / maxIndex);
-}
-
-// Keep in sync with android/.../TextTransitionTiming.kt.
-// Leave: from wherever it is, drift by `drift`, shrink to `minScale`, fade out, blur in.
-Look leaveLook(const Look &from, CGFloat p, CGFloat drift, CGFloat minScale, bool hasBlur)
-{
-  Look look;
-  look.translateX = from.translateX;
-  look.translateY = from.translateY + drift * p;
-  look.scale = from.scale + (minScale - from.scale) * p;
-  look.opacity = from.opacity * (1 - clamp01(p / 0.7));
-  look.blur = hasBlur ? from.blur + (1 - from.blur) * clamp01(p / 0.7) : 0;
-  return look;
-}
-
-// Settle: from wherever it is to rest (identity, opaque, sharp).
-Look settleLook(const Look &from, CGFloat p)
-{
-  Look look;
-  look.translateX = from.translateX * (1 - p);
-  look.translateY = from.translateY * (1 - p);
-  look.scale = from.scale + (1 - from.scale) * p;
-  look.opacity = from.opacity + (1 - from.opacity) * clamp01(p / 0.6);
-  look.blur = from.blur * (1 - clamp01(p / 0.8));
-  return look;
-}
-
-bool isRestLook(const Look &look)
-{
-  return std::fabs(look.translateX) < 0.01 && std::fabs(look.translateY) < 0.01 && std::fabs(look.scale - 1) < 0.001 &&
-      std::fabs(look.opacity - 1) < 0.001 && look.blur < 0.001;
-}
+const size_t kMaxTracks = 64;
 
 // Whether two glyph rects sit on top of each other on screen (same line, clearly overlapping).
-bool overlapsOnScreen(CGRect a, CGRect b)
+bool overlapsOnScreen(CGRect a, CGRect b, CGFloat tolerance = 0.3)
 {
   CGFloat overlapX = MIN(CGRectGetMaxX(a), CGRectGetMaxX(b)) - MAX(CGRectGetMinX(a), CGRectGetMinX(b));
   CGFloat overlapY = MIN(CGRectGetMaxY(a), CGRectGetMaxY(b)) - MAX(CGRectGetMinY(a), CGRectGetMinY(b));
-  return overlapX > 0.3 * MIN(a.size.width, b.size.width) && overlapY > 0.5 * MIN(a.size.height, b.size.height);
+  return overlapX > tolerance * MIN(a.size.width, b.size.width) && overlapY > 0.5 * MIN(a.size.height, b.size.height);
+}
+
+/// The kept ops that take their turn in the wave: runs in which a segment moves over a removed one.
+NSSet<JBTextTransitionOp *> *keptOpsInWave(
+    NSArray<JBTextTransitionOp *> *ops, CGRect (^oldRectOf)(JBTextTransitionOp *), CGRect (^newRectOf)(JBTextTransitionOp *))
+{
+  std::vector<CGRect> removed;
+  for (JBTextTransitionOp *op in ops) {
+    if (op.change == JBTextSegmentChangeRemoved) removed.push_back(oldRectOf(op));
+  }
+  NSMutableSet<JBTextTransitionOp *> *inWave = [NSMutableSet set];
+  for (NSUInteger i = 0; i < ops.count; i++) {
+    if (ops[i].change != JBTextSegmentChangeKept) continue;
+    NSUInteger start = i;
+    BOOL crosses = NO;
+    for (; i < ops.count && ops[i].change == JBTextSegmentChangeKept; i++) {
+      CGRect path = CGRectUnion(oldRectOf(ops[i]), newRectOf(ops[i]));
+      crosses = crosses || std::any_of(removed.begin(), removed.end(), [&](CGRect rect) { return overlapsOnScreen(path, rect); });
+    }
+    if (crosses) [inWave addObjectsFromArray:[ops subarrayWithRange:NSMakeRange(start, i - start)]];
+  }
+  return inWave;
+}
+
+void withoutActions(void (^changes)(void))
+{
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  changes();
+  [CATransaction commit];
 }
 
 CATransform3D transformFor(const Look &look)
@@ -178,146 +67,94 @@ CATransform3D transformFor(const Look &look)
   return CATransform3DScale(transform, look.scale, look.scale, 1);
 }
 
-CGRect pixelAligned(CGRect rect, CGFloat scale)
+void offsetLayer(CALayer *layer, CGPoint offset)
 {
-  CGFloat minX = std::floor(CGRectGetMinX(rect) * scale) / scale;
-  CGFloat minY = std::floor(CGRectGetMinY(rect) * scale) / scale;
-  CGFloat maxX = std::ceil(CGRectGetMaxX(rect) * scale) / scale;
-  CGFloat maxY = std::ceil(CGRectGetMaxY(rect) * scale) / scale;
-  return CGRectMake(minX, minY, maxX - minX, maxY - minY);
+  layer.position = CGPointMake(layer.position.x + offset.x, layer.position.y + offset.y);
 }
 
-NSRange glyphRangeFor(JBTextSnapshot *snapshot, NSRange characterRange)
-{
-  NSLayoutManager *layoutManager = snapshot.textStorage.layoutManagers.firstObject;
-  return [layoutManager glyphRangeForCharacterRange:characterRange actualCharacterRange:NULL];
-}
-
-CGRect textRectFor(JBTextSnapshot *snapshot, NSRange characterRange)
-{
-  NSLayoutManager *layoutManager = snapshot.textStorage.layoutManagers.firstObject;
-  NSTextContainer *textContainer = layoutManager.textContainers.firstObject;
-  CGRect rect = [layoutManager boundingRectForGlyphRange:glyphRangeFor(snapshot, characterRange)
-                                         inTextContainer:textContainer];
-  return CGRectOffset(rect, snapshot.textOrigin.x, snapshot.textOrigin.y);
-}
-
-void drawGlyphs(JBTextSnapshot *snapshot, NSRange characterRange)
-{
-  NSLayoutManager *layoutManager = snapshot.textStorage.layoutManagers.firstObject;
-  NSRange glyphRange = glyphRangeFor(snapshot, characterRange);
-  [layoutManager drawBackgroundForGlyphRange:glyphRange atPoint:snapshot.textOrigin];
-  [layoutManager drawGlyphsForGlyphRange:glyphRange atPoint:snapshot.textOrigin];
-}
-
-UIImage *renderImage(CGRect canvas, CGFloat scale, void (^draw)(void))
-{
-  UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
-  format.scale = scale;
-  format.opaque = NO;
-  format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
-  UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:canvas.size format:format];
-  return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-    CGContextTranslateCTM(context.CGContext, -canvas.origin.x, -canvas.origin.y);
-    draw();
-  }];
-}
-
-const vImage_CGImageFormat kBlurFormat = {
-    .bitsPerComponent = 8,
-    .bitsPerPixel = 32,
-    .colorSpace = NULL,
-    .bitmapInfo = (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
-    .version = 0,
-    .decode = NULL,
-    .renderingIntent = kCGRenderingIntentDefault,
+/// A slide that starts later (a delayed change), on top of what the segment is doing.
+struct Slide {
+  CGPoint offset;
+  CFTimeInterval start;
+  CGFloat duration;
 };
 
-// Blur levels are computed on a half-size copy (detail is blurred away anyway) with two tent
-// passes, which approximate a Gaussian; the layer scales them back up.
-NSArray *createBlurLevels(CGImageRef source, CGFloat maxSigma, int levels)
+/// A timeline as Core Animation plays it, relative to its start. Segments that move alike (every
+/// glyph of a wave, in every text) share one. nil: the property doesn't change.
+struct Track {
+  CAKeyframeAnimation *transform;
+  CAKeyframeAnimation *opacity;
+  CAKeyframeAnimation *contents;
+  /// Blur level at each key time of `contents` (its values are the segment's own images).
+  std::vector<NSUInteger> blur;
+  Look end;
+};
+
+/// The samples a linearly interpolated track needs: `fits(i, k, j)` tells whether sample k is close
+/// enough to the line from i to j.
+template <typename Fits>
+std::vector<size_t> keySamples(size_t count, Fits fits)
 {
-  NSMutableArray *images = [NSMutableArray array];
-  vImage_Buffer full;
-  if (vImageBuffer_InitWithCGImage(&full, (vImage_CGImageFormat *)&kBlurFormat, NULL, source, kvImageNoFlags) !=
-      kvImageNoError) {
-    return images;
+  std::vector<size_t> keys{0};
+  for (size_t j = 2; j < count; j++) {
+    for (size_t k = keys.back() + 1; k < j; k++) {
+      if (!fits(keys.back(), k, j)) {
+        keys.push_back(j - 1);
+        break;
+      }
+    }
   }
-  vImage_Buffer half, blurred, scratch;
-  vImagePixelCount width = MAX((vImagePixelCount)1, full.width / 2);
-  vImagePixelCount height = MAX((vImagePixelCount)1, full.height / 2);
-  vImageBuffer_Init(&half, height, width, 32, kvImageNoFlags);
-  vImageBuffer_Init(&blurred, height, width, 32, kvImageNoFlags);
-  vImageBuffer_Init(&scratch, height, width, 32, kvImageNoFlags);
-  vImageScale_ARGB8888(&full, &half, NULL, kvImageNoFlags);
+  keys.push_back(count - 1);
+  return keys;
+}
 
-  Pixel_8888 clear = {0, 0, 0, 0};
-  for (int level = 1; level < levels; level++) {
-    CGFloat sigma = maxSigma * level / (levels - 1) / 2;
-    uint32_t boxWidth = (uint32_t)std::floor(std::sqrt(3 * sigma * sigma + 1));
-    uint32_t kernel = MAX((uint32_t)3, (boxWidth * 2 - 1) | 1);
-    vImageTentConvolve_ARGB8888(&half, &scratch, NULL, 0, 0, kernel, kernel, clear, kvImageBackgroundColorFill);
-    vImageTentConvolve_ARGB8888(&scratch, &blurred, NULL, 0, 0, kernel, kernel, clear, kvImageBackgroundColorFill);
-    vImage_Error error = kvImageNoError;
-    CGImageRef image =
-        vImageCreateCGImageFromBuffer(&blurred, (vImage_CGImageFormat *)&kBlurFormat, NULL, NULL, kvImageNoFlags, &error);
-    if (error != kvImageNoError || !image) break;
-    [images addObject:(__bridge_transfer id)image];
+CAKeyframeAnimation *makeAnimation(NSString *keyPath, CGFloat duration, size_t count, const std::vector<size_t> &keys, id (^value)(size_t))
+{
+  NSMutableArray *values = [NSMutableArray arrayWithCapacity:keys.size()];
+  NSMutableArray *keyTimes = [NSMutableArray arrayWithCapacity:keys.size()];
+  for (size_t key : keys) {
+    [values addObject:value(key)];
+    [keyTimes addObject:@((CGFloat)key / (count - 1))];
   }
-  free(full.data);
-  free(half.data);
-  free(blurred.data);
-  free(scratch.data);
-  return images;
+  if (keys.size() == 2 && [values.firstObject isEqual:values.lastObject]) return nil;
+  CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:keyPath];
+  animation.values = values;
+  animation.keyTimes = keyTimes;
+  animation.duration = duration;
+  animation.fillMode = kCAFillModeBackwards;
+  // Without it ProMotion displays may play small motion at 60 Hz or less.
+  animation.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+  return animation;
 }
 
-NSCache *costCache(NSUInteger bytes)
+template <typename LookAt>
+Track makeTrack(CGFloat duration, int blurLevels, LookAt lookAt)
 {
-  NSCache *cache = [NSCache new];
-  cache.totalCostLimit = bytes;
-  return cache;
-}
+  size_t count = MAX((size_t)2, (size_t)std::ceil(duration * kSamplesPerSecond) + 1);
+  std::vector<Look> looks(count);
+  for (size_t i = 0; i < count; i++) looks[i] = lookAt(duration * i / (count - 1));
+  const Look *look = looks.data();
+  auto fits = [look](CGFloat Look::*part, CGFloat tolerance) {
+    return [=](size_t i, size_t k, size_t j) {
+      CGFloat line = look[i].*part + (look[j].*part - look[i].*part) * (k - i) / (j - i);
+      return std::fabs(line - look[k].*part) <= tolerance;
+    };
+  };
+  auto fitsX = fits(&Look::translateX, 0.02), fitsY = fits(&Look::translateY, 0.02), fitsScale = fits(&Look::scale, 0.001);
+  auto level = [=](size_t i) { return (NSUInteger)std::lround(look[i].blur * (blurLevels - 1)); };
 
-NSCache<NSString *, id> *sharpCache()
-{
-  static NSCache *cache;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    cache = costCache(kSharpCacheBytes);
-  });
-  return cache;
-}
-
-NSCache<NSString *, NSArray *> *blurCache()
-{
-  static NSCache *cache;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    cache = costCache(kBlurCacheBytes);
-  });
-  return cache;
-}
-
-NSUInteger imageBytes(CGImageRef image)
-{
-  return CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
-}
-
-// Everything about a segment's glyphs that changes how they are drawn.
-NSString *appearanceKey(JBTextSnapshot *snapshot, NSRange range)
-{
-  NSDictionary<NSAttributedStringKey, id> *attributes = [snapshot.textStorage attributesAtIndex:range.location
-                                                                                  effectiveRange:NULL];
-  UIFont *font = attributes[NSFontAttributeName];
-  return [NSString stringWithFormat:@"%@|%@|%.2f|%@|%@|%@|%@|%@",
-                                    [snapshot.string substringWithRange:range],
-                                    font.fontName,
-                                    font.pointSize,
-                                    attributes[NSForegroundColorAttributeName],
-                                    attributes[NSKernAttributeName],
-                                    attributes[NSShadowAttributeName],
-                                    attributes[NSUnderlineStyleAttributeName],
-                                    attributes[NSStrikethroughStyleAttributeName]];
+  Track track;
+  track.end = looks.back();
+  auto movesEvenly = [&](size_t i, size_t k, size_t j) { return fitsX(i, k, j) && fitsY(i, k, j) && fitsScale(i, k, j); };
+  track.transform = makeAnimation(@"transform", duration, count, keySamples(count, movesEvenly),
+                                  ^(size_t i) { return [NSValue valueWithCATransform3D:transformFor(look[i])]; });
+  track.opacity = makeAnimation(@"opacity", duration, count, keySamples(count, fits(&Look::opacity, 0.004)),
+                                ^(size_t i) { return @(look[i].opacity); });
+  auto hasSameBlur = [&](size_t i, size_t k, size_t j) { return level(i) == level(k) && level(k) == level(j); };
+  std::vector<size_t> blurKeys = keySamples(count, hasSameBlur);
+  for (size_t key : blurKeys) track.blur.push_back(level(key));
+  track.contents = makeAnimation(@"contents", duration, count, blurKeys, ^(size_t i) { return @(level(i)); });
+  return track;
 }
 
 } // namespace
@@ -357,25 +194,37 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
 @property (nonatomic, assign) CFTimeInterval animationStart;
 /// For an arriving segment: the leaving segment it replaces in its slot.
 @property (nonatomic, weak) JBTextSegment *partner;
-/// appearanceKey() of the drawn glyphs; equal keys can share images and layers.
+/// `appearanceForRange:` of the drawn glyphs; equal ones can share images and layers.
 @property (nonatomic, copy) NSString *appearance;
 /// Set when the timeline changed and the layer's animations must be rebuilt.
 @property (nonatomic, assign) BOOL needsAnimation;
 @property (nonatomic, assign) BOOL isHurrying;
 @end
 
-@implementation JBTextSegment
+@implementation JBTextSegment {
+  std::vector<Slide> _slides;
+}
 
 - (CFTimeInterval)endTime
 {
-  return _hasPendingLeave ? _leaveStart + totalTimeFor(_leaveDuration) : _startTime + totalTimeFor(_duration);
+  if (_hasPendingLeave) return _leaveStart + totalTimeFor(_leaveDuration);
+  CFTimeInterval end = _startTime + totalTimeFor(_duration);
+  for (const Slide &slide : _slides) end = MAX(end, slide.start + totalTimeFor(slide.duration));
+  return end;
 }
 
 - (Look)baseLookAt:(CFTimeInterval)time
 {
   CGFloat elapsed = time - _startTime;
   CGFloat p = elapsed >= totalTimeFor(_duration) ? 1 : springProgress(elapsed, _duration);
-  return _role == JBSegmentRoleLeave ? leaveLook(_from, p, _drift, _minScale, _hasBlur) : settleLook(_from, p);
+  Look look = _role == JBSegmentRoleLeave ? leaveLook(_from, p, _drift, _minScale, _hasBlur) : settleLook(_from, p);
+  for (const Slide &slide : _slides) {
+    CGFloat slideElapsed = time - slide.start;
+    CGFloat left = slideElapsed >= totalTimeFor(slide.duration) ? 0 : 1 - springProgress(slideElapsed, slide.duration);
+    look.translateX += slide.offset.x * left;
+    look.translateY += slide.offset.y * left;
+  }
+  return look;
 }
 
 - (Look)lookAt:(CFTimeInterval)time
@@ -410,9 +259,42 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   _from = from;
   _startTime = time;
   _duration = duration;
+  _slides.clear();
   _hasPendingLeave = NO;
   _animationStart = time;
   _needsAnimation = YES;
+}
+
+/// Slides from `offset` away to its rest position at `time` (in the future); until then it carries
+/// on as it is, `offset` away.
+- (void)slideFrom:(CGPoint)offset at:(CFTimeInterval)time duration:(CGFloat)duration now:(CFTimeInterval)now
+{
+  std::erase_if(_slides, [now](const Slide &slide) { return slide.start + totalTimeFor(slide.duration) <= now; });
+  // Another change in the same delay: one slide.
+  if (!_slides.empty() && _slides.back().start > now) {
+    _slides.back().offset.x += offset.x;
+    _slides.back().offset.y += offset.y;
+  } else {
+    _slides.push_back({offset, time, duration});
+  }
+  _animationStart = now;
+  _needsAnimation = YES;
+}
+
+/// Takes over the timeline of `segment` (the same glyphs, drawn differently).
+- (void)carryOnFrom:(JBTextSegment *)segment
+{
+  [self startRole:segment.role from:segment.from at:segment.startTime duration:segment.duration];
+  _slides = segment->_slides;
+}
+
+/// The timeline starts `late` later than planned.
+- (void)postponeBy:(CFTimeInterval)late
+{
+  _startTime += late;
+  _leaveStart += late;
+  _animationStart += late;
+  for (Slide &slide : _slides) slide.start += late;
 }
 
 /// Leaves at `time` (in the future) from whatever it looks like then.
@@ -425,10 +307,44 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   _needsAnimation = YES;
 }
 
+/// Shows `piece`, on the same timeline.
+- (void)show:(JBTextPiece *)piece
+{
+  _restRect = piece.rect;
+  _range = piece.range;
+  _appearance = piece.appearance;
+  _blurLevels = piece.images;
+  // Not `frame`: the layer may be transformed.
+  _layer.bounds = CGRectMake(0, 0, piece.canvas.size.width, piece.canvas.size.height);
+  _layer.position = CGPointMake(CGRectGetMidX(piece.canvas), CGRectGetMidY(piece.canvas));
+  _layer.contentsRect = piece.contentsRect;
+  _layer.contents = piece.images.firstObject;
+  _needsAnimation = YES;
+}
+
+/// The text is `factor` times as large now: so is what still shows of the old one.
+- (void)zoomBy:(CGFloat)factor
+{
+  CGAffineTransform zoom = CGAffineTransformMakeScale(factor, factor);
+  _restRect = CGRectApplyAffineTransform(_restRect, zoom);
+  _layer.bounds = CGRectApplyAffineTransform(_layer.bounds, zoom);
+  _layer.position = CGPointApplyAffineTransform(_layer.position, zoom);
+  _drift *= factor;
+  _fixedTranslateX *= factor;
+  _needsAnimation = YES;
+}
+
+/// Moves the segment (layer and rest rect) by `offset` without retargeting it.
+- (void)shiftBy:(CGPoint)offset
+{
+  offsetLayer(_layer, offset);
+  _restRect = CGRectOffset(_restRect, offset.x, offset.y);
+}
+
 - (void)applyAnimation
 {
   _needsAnimation = NO;
-  if (_role == JBSegmentRoleSettle && !_hasPendingLeave && isRestLook(_from)) {
+  if (_role == JBSegmentRoleSettle && !_hasPendingLeave && isRestLook(_from) && _slides.empty()) {
     // Already at rest: no animation, just the sharp glyphs.
     [_layer removeAllAnimations];
     _layer.transform = CATransform3DIdentity;
@@ -436,40 +352,59 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
     _layer.contents = _blurLevels.firstObject;
     return;
   }
-  CGFloat total = MAX(0.001, self.endTime - _animationStart);
-  size_t frameCount = MAX((size_t)2, (size_t)std::ceil(total * kFramesPerSecond) + 1);
-  NSMutableArray *transforms = [NSMutableArray arrayWithCapacity:frameCount];
-  NSMutableArray *opacities = [NSMutableArray arrayWithCapacity:frameCount];
-  NSMutableArray *contents = [NSMutableArray arrayWithCapacity:frameCount];
-  NSMutableArray *keyTimes = [NSMutableArray arrayWithCapacity:frameCount];
-  Look last;
-  for (size_t i = 0; i < frameCount; i++) {
-    CGFloat fraction = (CGFloat)i / (frameCount - 1);
-    last = [self lookAt:_animationStart + fraction * total];
-    [transforms addObject:[NSValue valueWithCATransform3D:transformFor(last)]];
-    [opacities addObject:@(last.opacity)];
-    NSUInteger level = (NSUInteger)std::lround(last.blur * (_blurLevels.count - 1));
-    [contents addObject:_blurLevels[MIN(level, _blurLevels.count - 1)]];
-    [keyTimes addObject:@(fraction)];
-  }
+  // A segment at rest that waits for its turn to leave does nothing until then.
+  BOOL restsUntilLeave = _hasPendingLeave && _role == JBSegmentRoleSettle && isRestLook([self baseLookAt:_animationStart]);
+  CFTimeInterval start = restsUntilLeave ? MAX(_animationStart, _leaveStart) : _animationStart;
+  const Track &track = [self trackFrom:start restsUntilLeave:restsUntilLeave];
 
   // Model values are the end state; the animations play from the start state.
-  _layer.transform = transformFor(last);
-  _layer.opacity = (float)last.opacity;
-  _layer.contents = contents.lastObject;
+  _layer.transform = transformFor(track.end);
+  _layer.opacity = (float)track.end.opacity;
+  _layer.contents = _blurLevels[MIN((NSUInteger)track.blur.back(), _blurLevels.count - 1)];
 
-  CFTimeInterval beginTime = [_layer convertTime:_animationStart fromLayer:nil];
-  NSDictionary<NSString *, NSArray *> *tracks = @{@"transform" : transforms, @"opacity" : opacities, @"contents" : contents};
-  for (NSString *keyPath in tracks) {
-    CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:keyPath];
-    animation.values = tracks[keyPath];
-    animation.keyTimes = keyTimes;
-    animation.duration = total;
-    animation.beginTime = beginTime;
-    animation.calculationMode = kCAAnimationLinear;
-    animation.fillMode = kCAFillModeBackwards;
-    [_layer addAnimation:animation forKey:keyPath];
+  if (track.contents) {
+    NSMutableArray *contents = [NSMutableArray arrayWithCapacity:track.blur.size()];
+    for (NSUInteger level : track.blur) [contents addObject:_blurLevels[MIN(level, _blurLevels.count - 1)]];
+    track.contents.values = contents;
   }
+  CFTimeInterval beginTime = [_layer convertTime:start fromLayer:nil];
+  [self play:track.transform forKey:@"transform" at:beginTime];
+  [self play:track.opacity forKey:@"opacity" at:beginTime];
+  [self play:track.contents forKey:@"contents" at:beginTime];
+}
+
+/// nil: that property doesn't change. The layer copies the animation, so shared ones can be reused.
+- (void)play:(nullable CAKeyframeAnimation *)animation forKey:(NSString *)key at:(CFTimeInterval)beginTime
+{
+  if (animation) {
+    animation.beginTime = beginTime;
+    [_layer addAnimation:animation forKey:key];
+  } else {
+    [_layer removeAnimationForKey:key];
+  }
+}
+
+- (const Track &)trackFrom:(CFTimeInterval)start restsUntilLeave:(BOOL)restsUntilLeave
+{
+  // Everything `lookAt:` depends on, relative to `start`.
+  using Key = std::vector<double>;
+  Key key{(double)_blurLevels.count, _drift, _minScale, (double)_hasBlur, (double)_hasFixedX, _hasFixedX ? _fixedTranslateX : 0};
+  auto timeline = restsUntilLeave
+      // The same as a leave from rest that starts now.
+      ? std::array<double, 10>{JBSegmentRoleLeave, 0, 0, 1, 1, 0, 0, _leaveDuration, -1, 0}
+      : std::array<double, 10>{(double)_role, _from.translateX, _from.translateY, _from.scale, _from.opacity, _from.blur,
+                               _startTime - start, _duration, _hasPendingLeave ? _leaveStart - start : -1,
+                               _hasPendingLeave ? _leaveDuration : 0};
+  key.insert(key.end(), timeline.begin(), timeline.end());
+  for (const Slide &slide : _slides) {
+    key.insert(key.end(), {slide.offset.x, slide.offset.y, slide.start - start, slide.duration});
+  }
+  static std::map<Key, Track> tracks;
+  auto known = tracks.find(key);
+  if (known != tracks.end()) return known->second;
+  if (tracks.size() >= kMaxTracks) tracks.clear();
+  return tracks[key] = makeTrack(MAX(0.001, self.endTime - start), (int)_blurLevels.count,
+                                 [&](CGFloat time) { return [self lookAt:start + time]; });
 }
 
 @end
@@ -485,32 +420,21 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   /// Segments of earlier text, on their way out.
   NSMutableArray<JBTextSegment *> *_leaving;
   NSUInteger _generation;
+  /// When the transition started from rest, until `startAt:` (0: it has its final start).
+  CFTimeInterval _provisionalStart;
   /// When the latest transition starts (its change + its delay). Changes that arrive before
   /// then join it: they keep this start instead of delaying it again.
   CFTimeInterval _transitionStart;
   /// When everything on screen has settled or left (the scheduled finish). Changes that may not
   /// animate (`lands`) never move it later.
   CFTimeInterval _endTime;
+  /// Blur its images were drawn with.
+  CGFloat _blurScale;
   /// Direction of the transition that started the running one; changes that land keep it.
   CGFloat _direction;
   /// Segments told to leave by the change being applied (`leave:`); the leaving cap never
   /// drops below twice that, so one change never loses glyphs that haven't left yet.
   NSUInteger _leftByThisChange;
-}
-
-+ (CGFloat)progressAtTime:(CGFloat)time duration:(CGFloat)duration
-{
-  return springProgress(time, duration);
-}
-
-+ (CGFloat)totalTimeForDuration:(CGFloat)duration
-{
-  return totalTimeFor(duration);
-}
-
-+ (CGFloat)settleTimeForMode:(JBTextTransitionMode)mode duration:(CGFloat)duration
-{
-  return motionForMode(mode).minIntervalFactor * (duration > 0 ? duration : kDefaultDuration);
 }
 
 - (instancetype)initWithParentLayer:(CALayer *)parent onFinish:(void (^)(void))onFinish
@@ -529,65 +453,36 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   return _container != nil;
 }
 
-- (CFTimeInterval)transitionStart
+- (NSArray<JBTextSegment *> *)segments
 {
-  return _transitionStart;
+  return [_current arrayByAddingObjectsFromArray:_leaving];
 }
 
-- (BOOL)isWaitingToStart
+- (CGRect)textBounds
 {
-  return _container != nil && CACurrentMediaTime() < _transitionStart;
+  CGRect bounds = CGRectNull;
+  for (JBTextSegment *segment in _current) bounds = CGRectUnion(bounds, segment.restRect);
+  return bounds;
 }
 
-- (JBTextSegment *)segmentFor:(JBTextSnapshot *)snapshot range:(NSRange)range motion:(Motion)motion scale:(CGFloat)scale
+- (BOOL)hasLeavingSegments
+{
+  return _leaving.count > 0;
+}
+
+- (BOOL)isWaitingToStartAt:(CFTimeInterval)time
+{
+  return _container != nil && time < _transitionStart;
+}
+
+- (JBTextSegment *)segmentFor:(JBTextPiece *)piece motion:(Motion)motion scale:(CGFloat)scale
 {
   JBTextSegment *segment = [JBTextSegment new];
-  segment.restRect = textRectFor(snapshot, range);
-  segment.range = range;
-  segment.appearance = appearanceKey(snapshot, range);
-  CGFloat lineHeight = segment.restRect.size.height;
-  CGFloat maxBlur = motion.blurScale * MIN(10, MAX(2, lineHeight * 0.15));
-  // Room for ink outside the line box (diacritics, italics) and for the blur.
-  CGFloat padding = MAX(3 * maxBlur, 0.35 * lineHeight);
-  CGRect canvas = pixelAligned(CGRectInset(segment.restRect, -padding, -padding), scale);
-
-  // Same glyphs at the same sub-pixel offset in the same canvas draw identically.
-  NSString *sharpKey = [NSString stringWithFormat:@"%@|%.0fx%.0f|%.3f,%.3f|%.1f",
-                                                  segment.appearance,
-                                                  canvas.size.width * scale,
-                                                  canvas.size.height * scale,
-                                                  segment.restRect.origin.x - canvas.origin.x,
-                                                  segment.restRect.origin.y - canvas.origin.y,
-                                                  scale];
-  id sharp = [sharpCache() objectForKey:sharpKey];
-  if (!sharp) {
-    CGImageRef image = renderImage(canvas, scale, ^{
-                         drawGlyphs(snapshot, range);
-                       }).CGImage;
-    sharp = (__bridge id)image;
-    [sharpCache() setObject:sharp forKey:sharpKey cost:imageBytes(image)];
-  }
-  NSMutableArray *levels = [NSMutableArray arrayWithObject:sharp];
-  if (motion.hasBlur()) {
-    NSString *blurKey = [NSString stringWithFormat:@"%@|%.2f", sharpKey, maxBlur];
-    NSArray *blurred = [blurCache() objectForKey:blurKey];
-    if (!blurred) {
-      blurred = createBlurLevels((__bridge CGImageRef)sharp, maxBlur * scale, kBlurLevels);
-      NSUInteger bytes = 0;
-      for (id image in blurred) bytes += imageBytes((__bridge CGImageRef)image);
-      [blurCache() setObject:blurred forKey:blurKey cost:bytes];
-    }
-    [levels addObjectsFromArray:blurred];
-  }
-  segment.blurLevels = levels;
   segment.hasBlur = motion.hasBlur();
-
-  CALayer *layer = [CALayer layer];
-  layer.frame = canvas;
-  layer.contentsScale = scale;
-  layer.contents = levels.firstObject;
-  segment.layer = layer;
-  [_container addSublayer:layer];
+  segment.layer = [CALayer layer];
+  segment.layer.contentsScale = scale;
+  [segment show:piece];
+  [_container addSublayer:segment.layer];
   return segment;
 }
 
@@ -660,9 +555,9 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
                 bounds:(CGRect)bounds
             viewOffset:(CGPoint)viewOffset
                  scale:(CGFloat)scale
+                   now:(CFTimeInterval)now
 {
   Motion motion = motionForMode(mode);
-  CFTimeInterval now = CACurrentMediaTime();
   BOOL isWaitingToStart = _container && now < _transitionStart;
   // A change that may not animate re-aims the running transition and keeps its end (and its
   // direction). Past the delay it also starts no new wave: no stagger, no hurry, and each
@@ -672,31 +567,46 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   CFTimeInterval deadline = _endTime;
   CGFloat direction = reaims ? _direction : plan.direction;
   CGFloat staggerStep = landsNow ? 0 : staggerStepFor(stagger, plan.maxStaggerIndex);
-  if (!reaims) {
-    _direction = direction;
-    _lastStaggerSpread = staggerStep * plan.maxStaggerIndex;
-  }
-  CGFloat hurryDuration = MIN(kHurryDuration, duration > 0 ? duration : kDefaultDuration);
+  if (!reaims) _direction = direction;
+  CGFloat hurryDuration = hurryDurationFor(duration);
   // Every position's schedule (leaving, kept, arriving) counts from `base`: `delay` after the
   // change, or the start of the running transition if it is still waiting for it.
   CFTimeInterval base = isWaitingToStart ? _transitionStart : now + (reaims ? 0 : MAX(0, delay));
   if (!reaims) _transitionStart = base;
   CGFloat baseDelay = base - now;
+  CFTimeInterval lastStart = base + staggerStep * plan.maxStaggerIndex;
 
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
 
+  _blurScale = motion.blurScale;
+  // Draw together what needs new segments: what arrives, and from rest the text on screen.
+  BOOL isFromRest = !_container;
+  NSMutableArray<NSValue *> *newRanges = [NSMutableArray array], *oldRanges = [NSMutableArray array];
+  for (JBTextTransitionOp *op in plan.ops) {
+    if (op.change == JBTextSegmentChangeInserted || (isFromRest && op.change == JBTextSegmentChangeKept)) {
+      [newRanges addObject:[NSValue valueWithRange:op.newRange]];
+    } else if (isFromRest) {
+      [oldRanges addObject:[NSValue valueWithRange:op.oldRange]];
+    }
+  }
+  NSDictionary<NSValue *, JBTextPiece *> *newPieces = [to piecesForRanges:newRanges blurScale:motion.blurScale scale:scale];
+  NSDictionary<NSValue *, JBTextPiece *> *oldPieces = [from piecesForRanges:oldRanges blurScale:motion.blurScale scale:scale];
+  JBTextSegment * (^makeSegment)(JBTextSnapshot *, NSDictionary *, NSRange) =
+      ^(JBTextSnapshot *text, NSDictionary<NSValue *, JBTextPiece *> *pieces, NSRange range) {
+        NSValue *key = [NSValue valueWithRange:range];
+        JBTextPiece *piece = pieces[key] ?: [text piecesForRanges:@[ key ] blurScale:motion.blurScale scale:scale][key];
+        return [self segmentFor:piece motion:motion scale:scale];
+      };
+
   if (!_container) {
+    _provisionalStart = now;
     _container = [CALayer layer];
     _container.masksToBounds = NO;
     [_parent addSublayer:_container];
   } else {
     // Keep what is on screen in place while the view moves under it.
-    for (JBTextSegment *segment in [_current arrayByAddingObjectsFromArray:_leaving]) {
-      CGPoint position = segment.layer.position;
-      segment.layer.position = CGPointMake(position.x + viewOffset.x, position.y + viewOffset.y);
-      segment.restRect = CGRectOffset(segment.restRect, viewOffset.x, viewOffset.y);
-    }
+    for (JBTextSegment *segment in self.segments) [segment shiftBy:viewOffset];
   }
   _container.frame = bounds;
 
@@ -733,62 +643,71 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
     byRange[[NSValue valueWithRange:segment.range]] = segment;
   }
 
+  NSSet<JBTextTransitionOp *> *keptInWave = staggerStep == 0 ? nil : keptOpsInWave(plan.ops, ^CGRect(JBTextTransitionOp *op) {
+    JBTextSegment *segment = byRange[[NSValue valueWithRange:op.oldRange]];
+    return segment ? segment.restRect : [from rectForRange:op.oldRange];
+  }, ^CGRect(JBTextTransitionOp *op) {
+    return [to rectForRange:op.newRange];
+  });
+  // Segments whose start depends on the ones around them.
+  NSMutableArray<JBTextSegment *> *arriving = [NSMutableArray array];
+  NSMapTable<JBTextSegment *, NSNumber *> *crossing = [NSMapTable strongToStrongObjectsMapTable];
+
   NSMutableArray<JBTextSegment *> *settling = [NSMutableArray array];
   for (JBTextTransitionOp *op in plan.ops) {
     switch (op.change) {
       case JBTextSegmentChangeKept: {
         NSValue *key = [NSValue valueWithRange:op.oldRange];
         JBTextSegment *existing = byRange[key];
-        CGRect newRect = textRectFor(to, op.newRange);
-        if (existing) {
-          [byRange removeObjectForKey:key];
-          CGFloat deltaX = existing.restRect.origin.x - newRect.origin.x;
-          CGFloat deltaY = existing.restRect.origin.y - newRect.origin.y;
-          BOOL isPixelShift = std::fabs(deltaX * scale - std::round(deltaX * scale)) < 0.01 &&
-              std::fabs(deltaY * scale - std::round(deltaY * scale)) < 0.01;
-          if ([existing.appearance isEqualToString:appearanceKey(to, op.newRange)] && isPixelShift) {
-            // Same glyphs: keep the layer and its images, move it to the new rest position.
-            Look current = [existing lookAt:now];
-            existing.range = op.newRange;
-            // Kept segments that are moving re-aim at once; one at rest moves when the
-            // transition starts; one still waiting for its start keeps it.
-            CFTimeInterval keptStart =
-                existing.startTime > now ? existing.startTime : (isRestLook(current) ? base : now);
-            if (std::fabs(deltaX) > 0.001 || std::fabs(deltaY) > 0.001) {
-              CGPoint position = existing.layer.position;
-              existing.layer.position = CGPointMake(position.x - deltaX, position.y - deltaY);
-              existing.restRect = newRect;
-              current.translateX += deltaX;
-              current.translateY += deltaY;
-              [existing startRole:JBSegmentRoleSettle from:current at:keptStart duration:duration];
-            } else if (existing.role != JBSegmentRoleSettle) {
-              [existing startRole:JBSegmentRoleSettle from:current at:now duration:duration];
-            }
-            [settling addObject:existing];
-            break;
-          }
-        }
-        // Different glyphs or style (e.g. colour), or a sub-pixel move: redraw from the new
-        // text, starting from wherever the old piece is now.
-        Look current;
-        CGRect oldRect = textRectFor(from, op.oldRange);
-        CFTimeInterval startTime = base;
-        if (existing) {
-          current = [existing lookAt:now];
-          oldRect = existing.restRect;
-          startTime = existing.startTime > now ? existing.startTime : (isRestLook(current) ? base : now);
+        [byRange removeObjectForKey:key];
+        Look current = existing ? [existing lookAt:now] : Look();
+        CGRect oldRect = existing ? existing.restRect : [from rectForRange:op.oldRange];
+        CGRect newRect = [to rectForRange:op.newRange];
+        CGPoint offset = CGPointMake(oldRect.origin.x - newRect.origin.x, oldRect.origin.y - newRect.origin.y);
+
+        // It moves when the transition starts, or over segments that leave: in its turn.
+        BOOL isInWave = [keptInWave containsObject:op];
+        CFTimeInterval turn = isInWave ? base + op.staggerIndex * staggerStep : base;
+        lastStart = MAX(lastStart, turn);
+        // One that is still waiting for its start keeps it, unless the whole transition waits.
+        BOOL isWaiting = existing && existing.startTime > now;
+        BOOL joins = isWaitingToStart && existing.from.opacity > kInvisibleOpacity;
+        CFTimeInterval start = isWaiting && !joins ? existing.startTime : turn;
+
+        JBTextSegment *segment = existing;
+        BOOL isPixelShift = std::fabs(offset.x * scale - std::round(offset.x * scale)) < 0.01 &&
+            std::fabs(offset.y * scale - std::round(offset.y * scale)) < 0.01;
+        if (existing && isPixelShift && [existing.appearance isEqualToString:[to appearanceForRange:op.newRange]]) {
+          // Same glyphs: keep the layer and its images, move it to the new rest position.
+          existing.range = op.newRange;
+          offsetLayer(existing.layer, CGPointMake(-offset.x, -offset.y));
+          existing.restRect = newRect;
+        } else {
+          // Different glyphs or style (e.g. colour), or a sub-pixel move: redraw from the new text.
+          segment = makeSegment(to, newPieces, op.newRange);
+          segment.partner = existing.partner;
+          if (existing) [segment carryOnFrom:existing];
           [existing.layer removeFromSuperlayer];
         }
-        JBTextSegment *segment = [self segmentFor:to range:op.newRange motion:motion scale:scale];
-        segment.partner = existing.partner;
-        current.translateX += oldRect.origin.x - segment.restRect.origin.x;
-        current.translateY += oldRect.origin.y - segment.restRect.origin.y;
-        [segment startRole:JBSegmentRoleSettle from:current at:startTime duration:duration];
         [settling addObject:segment];
+        if (isInWave) [crossing setObject:@(start) forKey:segment];
+
+        // Its own motion carries on when everything around it swaps in place, or when nothing about
+        // it changes.
+        BOOL moves = std::fabs(offset.x) > 0.001 || std::fabs(offset.y) > 0.001 || (isWaiting && start != existing.startTime);
+        if (existing && (landsNow || !moves)) break;
+        if (existing && !isWaiting && !isRestLook(current) && start > now) {
+          // It finishes the move it is in first.
+          [segment slideFrom:offset at:start duration:duration now:now];
+        } else {
+          current.translateX += offset.x;
+          current.translateY += offset.y;
+          [segment startRole:JBSegmentRoleSettle from:current at:start duration:duration];
+        }
         break;
       }
       case JBTextSegmentChangeInserted: {
-        JBTextSegment *segment = [self segmentFor:to range:op.newRange motion:motion scale:scale];
+        JBTextSegment *segment = makeSegment(to, newPieces, op.newRange);
         Look start;
         start.translateY = direction * segment.restRect.size.height * motion.offsetFactor;
         start.scale = motion.minScale;
@@ -797,48 +716,32 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
         CFTimeInterval startTime = base + op.staggerIndex * staggerStep;
         CGFloat segmentDuration = duration;
         JBTextSegment *young = takenOver[@(op.staggerIndex)];
-        if (young && landsNow) {
-          // A change that lands replaces the glyph, not the motion: the new one carries on
-          // with the timeline of the one it replaces.
+        if (young) {
+          // Replaced before it showed, or by a change that lands: the slot isn't pushed back.
           Look youngNow = [young lookAt:now];
-          if ([young isWaitingAt:now]) {
-            // Still waiting for its turn: keep its schedule.
-            start = young.from;
-            startTime = young.startTime;
-            segmentDuration = young.duration;
-          } else if (young.endTime - now < kMinLandWindow || isRestLook(youngNow)) {
+          BOOL isArriving = young.from.opacity <= kInvisibleOpacity && std::fabs(young.from.translateX) < 0.01;
+          if (landsNow && (young.endTime - now < kMinLandWindow || isRestLook(youngNow))) {
             // Landed (or about to): at rest at once, as after the transition.
             start = Look();
             startTime = now;
             segmentDuration = durationForTotalTime(0);
-          } else if (young.from.opacity <= kInvisibleOpacity && std::fabs(young.from.translateX) < 0.01) {
-            // Arriving (straight at its final x): carry on with its rise.
-            start = young.from;
-            startTime = young.startTime;
-            segmentDuration = young.duration;
-          } else {
-            // Moving (a kept segment sliding): from where it is, landing when it would have.
+          } else if (landsNow && !isArriving) {
+            // Moving (a kept segment sliding), or about to: from where it is, landing when it
+            // would have.
             start = youngNow;
             start.translateX += young.restRect.origin.x - segment.restRect.origin.x;
             start.translateY += young.restRect.origin.y - segment.restRect.origin.y;
-            startTime = now;
-            segmentDuration = durationForTotalTime(young.endTime - now);
-          }
-          JBTextSegment *partner = young.partner;
-          segment.partner = partner;
-          if (partner.hasPendingLeave && partner.leaveStart > MAX(startTime, now)) {
-            [partner leaveAt:MAX(startTime, now) duration:partner.leaveDuration now:now];
-          }
-        } else if (young) {
-          // The slot's previous arrival never got to show. Don't push the slot back: carry
-          // on with its rise if it has started, otherwise keep its (earlier) start.
-          if (young.startTime <= now) {
+            startTime = MAX(now, young.startTime);
+            segmentDuration = young.startTime > now ? young.duration : durationForTotalTime(young.endTime - now);
+          } else if (landsNow || young.startTime <= now) {
+            // Carry on with its rise.
             start = young.from;
             startTime = young.startTime;
             segmentDuration = young.duration;
           } else {
             startTime = MIN(startTime, young.startTime);
           }
+          // Its partner (the glyph it replaced) leaves no later than the new one arrives.
           JBTextSegment *partner = young.partner;
           segment.partner = partner;
           if (partner.hasPendingLeave && partner.leaveStart > MAX(startTime, now)) {
@@ -846,6 +749,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
           }
         } else {
           segment.partner = leftByIndex[@(op.staggerIndex)];
+          [arriving addObject:segment];
         }
         // The segment it replaces stays where it is (even if the slot moved); this one
         // arrives straight at its final place.
@@ -877,7 +781,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
           // current segments it covers leave below.
           break;
         } else {
-          segment = [self segmentFor:from range:op.oldRange motion:motion scale:scale];
+          segment = makeSegment(from, oldPieces, op.oldRange);
         }
         [self leave:segment
                  at:now
@@ -900,19 +804,9 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   }
   _current = settling;
 
-  // Leaving segments stay at their own x, so when the width changes an arrival can land on an
-  // old glyph that is still waiting for its turn. That glyph leaves no later than the arrival.
-  for (JBTextSegment *arriving in _current) {
-    if (arriving.role != JBSegmentRoleSettle || arriving.from.opacity > kInvisibleOpacity) continue;
-    CFTimeInterval arrival = MAX(now, arriving.startTime);
-    for (JBTextSegment *leaving in _leaving) {
-      if (!leaving.hasPendingLeave || leaving.leaveStart <= arrival) continue;
-      CGRect onScreen = CGRectOffset(leaving.restRect, leaving.fixedTranslateX, 0);
-      if (overlapsOnScreen(onScreen, arriving.restRect)) {
-        [leaving leaveAt:arrival duration:leaving.leaveDuration now:now];
-      }
-    }
-  }
+  if (staggerStep > 0) lastStart = MAX(lastStart, [self letKeptPass:arriving]);
+  if (!reaims) _lastStaggerSpread = lastStart - base;
+  [self clearPathsAt:now crossing:crossing];
 
   // A change that lands never moves the end: whatever would land later lands by then.
   if (reaims) {
@@ -927,27 +821,11 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
     }
   }
 
-  // Bound the leaving pile: per position of the longer of the new text and what this change
-  // removes (a text that gets shorter, `SAR 1,234.55 → *****`, removes more segments than the
-  // new text has; a cap from the new text alone cut whole glyphs of the old one at once).
-  NSUInteger maxLeaving = MAX(kMinMaxLeaving, kMaxLeavingPerSegment * MAX(_current.count, _leftByThisChange));
-  if (_leaving.count > maxLeaving) {
-    // Drop the most faded first, so what disappears is already (nearly) invisible; among
-    // equally faded ones the oldest (stable sort, same as Android).
-    [_leaving sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(JBTextSegment *a, JBTextSegment *b) {
-      CGFloat opacityA = [a lookAt:now].opacity;
-      CGFloat opacityB = [b lookAt:now].opacity;
-      return opacityA < opacityB ? NSOrderedAscending : opacityA > opacityB ? NSOrderedDescending : NSOrderedSame;
-    }];
-    while (_leaving.count > maxLeaving) {
-      [_leaving.firstObject.layer removeFromSuperlayer];
-      [_leaving removeObjectAtIndex:0];
-    }
-  }
+  [self capLeavingAt:now];
 
   // Only segments whose timeline changed get new animations.
   CFTimeInterval endTime = now;
-  for (JBTextSegment *segment in [_current arrayByAddingObjectsFromArray:_leaving]) {
+  for (JBTextSegment *segment in self.segments) {
     if (segment.needsAnimation) [segment applyAnimation];
     endTime = MAX(endTime, segment.endTime);
   }
@@ -956,40 +834,125 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
   [self scheduleFinishAt:endTime];
 }
 
-- (void)shiftBy:(CGPoint)offset bounds:(CGRect)bounds
+/// In a wave, a segment arrives once the kept ones that slide over its place have passed it. Returns
+/// the last start.
+- (CFTimeInterval)letKeptPass:(NSArray<JBTextSegment *> *)arriving
 {
-  if (!_container) return;
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  if (std::fabs(offset.x) > 0.001 || std::fabs(offset.y) > 0.001) {
-    for (JBTextSegment *segment in [_current arrayByAddingObjectsFromArray:_leaving]) {
-      CGPoint position = segment.layer.position;
-      segment.layer.position = CGPointMake(position.x + offset.x, position.y + offset.y);
-      segment.restRect = CGRectOffset(segment.restRect, offset.x, offset.y);
+  CFTimeInterval lastStart = 0;
+  for (JBTextSegment *segment in arriving) {
+    CFTimeInterval due = segment.startTime, latest = due + kMaxClearingWait, start = due;
+    for (JBTextSegment *kept in _current) {
+      if (kept.from.opacity <= kInvisibleOpacity) continue;
+      for (CFTimeInterval time = due; time < latest; time += 1 / kSamplesPerSecond) {
+        CGRect rect = CGRectOffset(kept.restRect, [kept lookAt:time].translateX, 0);
+        if (overlapsOnScreen(rect, segment.restRect, kClearedOverlap)) start = MAX(start, MIN(latest, time + 1 / kSamplesPerSecond));
+      }
+    }
+    if (start > due) [segment startRole:segment.role from:segment.from at:start duration:segment.duration];
+    lastStart = MAX(lastStart, start);
+  }
+  return lastStart;
+}
+
+/// Leaving segments stay at their own x, so when the width changes an arrival can land on an old
+/// glyph that is still waiting for its turn, or a kept one can move over it (`crossing`: when). That
+/// glyph leaves no later than the other one starts.
+- (void)clearPathsAt:(CFTimeInterval)now crossing:(NSMapTable<JBTextSegment *, NSNumber *> *)crossing
+{
+  for (JBTextSegment *segment in _current) {
+    NSNumber *turn = [crossing objectForKey:segment];
+    if (!turn && segment.from.opacity > kInvisibleOpacity) continue;
+    CFTimeInterval start = MAX(now, turn ? turn.doubleValue : segment.startTime);
+    CGRect path = segment.restRect;
+    if (turn) path = CGRectUnion(path, CGRectOffset(path, [segment lookAt:start].translateX, 0));
+    for (JBTextSegment *leaving in _leaving) {
+      if (!leaving.hasPendingLeave || leaving.leaveStart <= start) continue;
+      if (overlapsOnScreen(CGRectOffset(leaving.restRect, leaving.fixedTranslateX, 0), path)) {
+        [leaving leaveAt:start duration:leaving.leaveDuration now:now];
+      }
     }
   }
+}
+
+/// Bounds the leaving pile: per position of the longer of the new text and what this change removes
+/// (a text that gets shorter, `SAR 1,234.55 → *****`, removes more segments than the new text has).
+/// The most faded go first, so what disappears is already (nearly) invisible; among equally faded
+/// ones the oldest (stable sort, same as Android).
+- (void)capLeavingAt:(CFTimeInterval)now
+{
+  NSUInteger maxLeaving = MAX(kMinMaxLeaving, kMaxLeavingPerSegment * MAX(_current.count, _leftByThisChange));
+  if (_leaving.count <= maxLeaving) return;
+  [_leaving sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(JBTextSegment *a, JBTextSegment *b) {
+    return [@([a lookAt:now].opacity) compare:@([b lookAt:now].opacity)];
+  }];
+  while (_leaving.count > maxLeaving) {
+    [_leaving.firstObject.layer removeFromSuperlayer];
+    [_leaving removeObjectAtIndex:0];
+  }
+}
+
+- (void)startAt:(CFTimeInterval)now
+{
+  if (_provisionalStart == 0) return;
+  CFTimeInterval late = now - _provisionalStart;
+  _provisionalStart = 0;
+  if (!_container) return;
+  // The segments' animations run on the container's clock: turn that back and move their times.
+  withoutActions(^{
+    self->_container.timeOffset = -late;
+  });
+  for (JBTextSegment *segment in self.segments) {
+    [segment postponeBy:late];
+  }
+  _transitionStart += late;
+  [self scheduleFinishAt:_endTime + late];
+}
+
+- (void)redrawFrom:(JBTextSnapshot *)text bounds:(CGRect)bounds scale:(CGFloat)scale
+{
+  NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+  for (JBTextSegment *segment in _current) [ranges addObject:[NSValue valueWithRange:segment.range]];
+  NSDictionary<NSValue *, JBTextPiece *> *pieces = [text piecesForRanges:ranges blurScale:_blurScale scale:scale];
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
   _container.frame = bounds;
+  CGFloat zoom = 1;
+  for (JBTextSegment *segment in _current) {
+    JBTextPiece *piece = pieces[[NSValue valueWithRange:segment.range]];
+    if (segment.restRect.size.height > 0) zoom = piece.rect.size.height / segment.restRect.size.height;
+    [segment show:piece];
+    [segment applyAnimation];
+  }
+  if (std::fabs(zoom - 1) > 0.001) {
+    for (JBTextSegment *segment in _leaving) {
+      [segment zoomBy:zoom];
+      [segment applyAnimation];
+    }
+  }
   [CATransaction commit];
+}
+
+- (void)shiftBy:(CGPoint)offset bounds:(CGRect)bounds
+{
+  withoutActions(^{
+    for (JBTextSegment *segment in self.segments) [segment shiftBy:offset];
+    self->_container.frame = bounds;
+  });
 }
 
 - (void)shiftLeavingBy:(CGPoint)offset
 {
-  if (!_container || _leaving.count == 0 || (std::fabs(offset.x) <= 0.001 && std::fabs(offset.y) <= 0.001)) return;
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  for (JBTextSegment *segment in _leaving) {
-    CGPoint position = segment.layer.position;
-    segment.layer.position = CGPointMake(position.x + offset.x, position.y + offset.y);
-    segment.restRect = CGRectOffset(segment.restRect, offset.x, offset.y);
-  }
-  [CATransaction commit];
+  withoutActions(^{
+    for (JBTextSegment *segment in self->_leaving) [segment shiftBy:offset];
+  });
 }
 
 - (void)scheduleFinishAt:(CFTimeInterval)endTime
 {
   _endTime = endTime;
   NSUInteger generation = ++_generation;
-  CFTimeInterval delay = MAX(0, endTime - CACurrentMediaTime()) + 0.02;
+  CFTimeInterval removal = MAX(endTime, _transitionStart + _minimumDuration);
+  CFTimeInterval delay = MAX(0, removal - CACurrentMediaTime()) + 0.02;
   __weak __typeof(self) weakSelf = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     __typeof(self) strongSelf = weakSelf;
@@ -1002,6 +965,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
 
 - (void)removeAll
 {
+  _provisionalStart = 0;
   [_container removeFromSuperlayer];
   _container = nil;
   [_current removeAllObjects];

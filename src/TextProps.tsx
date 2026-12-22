@@ -35,7 +35,8 @@ export type ContentTransitionScope = "all" | "numbers" | "changed";
  * Animates the text natively whenever `text` changes.
  * - `numeric`: changed characters blur and slide vertically (SwiftUI `numericText`).
  * - `roll`: characters rise a short way and fade, one after another in reading order.
- *   `scope` picks which ones: all of them (default), the number only, or only what changed. Made for values that change quickly (chart scrubbing, sliders). Defaults:
+ *   `scope` picks which ones: all of them (default), the number only, or only what changed.
+ *   Made for values that change quickly (chart scrubbing, sliders). Defaults:
  *   `direction: 'up'`, `duration: 200`, `stagger: 30`.
  * - `blur`: changed segments blur out and in, in place.
  * - `fade`: changed segments cross-fade.
@@ -72,6 +73,7 @@ export type ContentTransition =
        * change is always shown. By default a roll waits until the previous one has landed
        * (its stagger spread plus ~0.65 × duration). `0` rolls on every change. Changes that
        * don't animate (`transitionKey` unchanged) are never held: they land the running roll.
+       * On iOS an explicit interval also holds changes that arrive during `delay`.
        */
       minInterval?: number;
       /**
@@ -87,6 +89,12 @@ export type ContentTransition =
       delay?: number;
       /** Defaults to `auto`. */
       unit?: ContentTransitionUnit;
+      /**
+       * iOS only. What the views around the text do when the change resizes it: `jump` straight to
+       * their new place (default), or `glide` there with the transition's delay and duration. The
+       * layout is final from the first frame either way. Vertical moves always jump.
+       */
+      neighbours?: "jump" | "glide";
     };
 
 export type RevealType = "none" | "roll" | "numeric" | "blur" | "fade";
@@ -148,6 +156,11 @@ export type AnimateableTextProps = Omit<NativeTextProps, "children"> & {
    * change. Values: string, number, boolean, or an array of those.
    */
   transitionKey?: TransitionKey;
+  /**
+   * iOS only. Changing it counts as a text change even when `text` stays the same, so texts that
+   * show parts of one value (`SAR`, `1,234`, `.50`) animate together.
+   */
+  changeKey?: TransitionKey;
 
   // Include optional responder props
   onStartShouldSetResponder?: () => boolean;

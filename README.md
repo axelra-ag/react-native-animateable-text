@@ -165,6 +165,11 @@ Text changes can animate natively, without per-frame JS (types and defaults: `sr
 
 - `contentTransition`: how a text change animates (`type`, `duration`, `direction`, `unit`,
   `stagger`, `scope` and `minInterval` for `roll`, `delay`). Off (`'none'`) by default.
+  `neighbours: 'glide'` (iOS) slides the views around the text to their new place with the same
+  timing, instead of jumping, when the change resizes it. Layout is final from the first frame.
+- `import { PlainAnimateableText } from 'react-native-animateable-text'` when the text only changes
+  through props: the same component without Reanimated's wrapper (no `animatedProps`, animated
+  styles or layout animations), so it mounts faster.
 - `reveal`: how the text appears the first time it is non-empty (`type`, `duration`,
   `direction`, `unit`, `stagger`, `delay`). Runs once per mounted view.
 - Both fall back to a cross-fade of the whole text when the old or the new text is truncated
@@ -196,6 +201,11 @@ const animatedProps = useAnimatedProps(() => ({
   chart rolls once, then the values swap instantly, however many changes arrive meanwhile.
 - The same applies to every change when `contentTransition` is `'none'` (e.g. while a `reveal`
   plays).
+
+### `changeKey` (iOS)
+
+Changing it counts as a text change even when `text` stays the same. Use it when several texts show
+parts of one value (`1,234` and `.50`) and should always animate together.
 
 ## [OMG, why would you build this?](https://www.npmjs.com/package/react-native-reanimated/v/1.4.0#omg-why-would-you-build-this-motivation)
 

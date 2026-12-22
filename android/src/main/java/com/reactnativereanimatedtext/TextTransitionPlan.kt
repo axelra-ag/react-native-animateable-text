@@ -97,10 +97,6 @@ enum class TextChangeDecision {
    */
   LAND;
 
-  /** Fixture name: instant, start, hold, join or land. */
-  val fixtureName: String
-    get() = name.lowercase()
-
   companion object {
     /**
      * Whether a text change may animate: contentTransition isn't 'none' and, with a
@@ -204,7 +200,9 @@ data class TextTransitionOp(val change: SegmentChange, val oldRange: IntRange?, 
   /**
    * Position of a REMOVED/INSERTED op in logical order, counted from the first changed
    * position (unchanged positions in between count too). A REMOVED and the INSERTED that
-   * replaces it share a position. 0 for KEPT. Its start is delayed by index × stagger.
+   * replaces it share a position. Its start is delayed by index × stagger. KEPT ops have the
+   * position of the first one in their run (0 before the first change): a run that moves over
+   * removed segments takes its turn there, as one block.
    */
   var staggerIndex: Int = 0
     internal set
@@ -215,28 +213,8 @@ class TextTransitionPlan(
     /** 1: content moves up (counting up), -1: moves down. */
     val direction: Int,
 ) {
-  /** Largest staggerIndex in [ops]. */
+  /** Largest staggerIndex of a REMOVED/INSERTED op. */
   val maxStaggerIndex: Int = assignStaggerIndices(ops)
-
-  /** Fixture format: staggerIndex of every REMOVED/INSERTED op in order, "∅" when there is none. */
-  fun staggerFixtureDescription(): String =
-      ops.filter { it.change != SegmentChange.KEPT }.joinToString(" ") { it.staggerIndex.toString() }.ifEmpty { "∅" }
-
-  fun fixtureDescription(oldText: String, newText: String): String =
-      ops.joinToString(" ") { op ->
-        val segment =
-            when (op.change) {
-              SegmentChange.INSERTED -> newText.substring(op.newRange!!)
-              else -> oldText.substring(op.oldRange!!)
-            }
-        val prefix =
-            when (op.change) {
-              SegmentChange.KEPT -> "="
-              SegmentChange.REMOVED -> "-"
-              SegmentChange.INSERTED -> "+"
-            }
-        prefix + segment.replace(" ", "␠")
-      }
 
   companion object {
     private const val MAX_LCS_SEGMENTS = 400
@@ -255,7 +233,8 @@ class TextTransitionPlan(
       if (unit == TextTransitionUnit.WHOLE) {
         return TextTransitionPlan(wholeText(oldText, newText).ops, resolvedDirection)
       }
-      if (mode.isNumeric) {
+      // Blur and fade: numbers keep their digits by place too, other texts the longest common part.
+      if (mode.isNumeric || (isNumber(oldText) && isNumber(newText))) {
         return TextTransitionPlan(
             numericOps(
                 oldSegments,
@@ -296,15 +275,19 @@ private data class Segment(val range: IntRange, val text: String)
 
 // Positions in logical order: a KEPT op is one position; a run of REMOVED ops followed by
 // INSERTED ops shares positions, aligned at the run's trailing end when more were removed
-// (numeric slots) and at its start otherwise. Indices count from the first changed position.
+// (numeric slots) and at its start otherwise. Indices count from the first changed position. A run
+// of KEPT ops shares its first position.
 private fun assignStaggerIndices(ops: List<TextTransitionOp>): Int {
   var position = 0
   var firstChanged = -1
   var i = 0
   while (i < ops.size) {
     if (ops[i].change == SegmentChange.KEPT) {
-      position++
-      i++
+      val runPosition = if (firstChanged < 0) 0 else position - firstChanged
+      while (i < ops.size && ops[i].change == SegmentChange.KEPT) {
+        ops[i++].staggerIndex = runPosition
+        position++
+      }
       continue
     }
     val runStart = i
@@ -319,7 +302,7 @@ private fun assignStaggerIndices(ops: List<TextTransitionOp>): Int {
     for (k in 0 until inserted) ops[insertedStart + k].staggerIndex = position + insertedOffset + k - firstChanged
     position += maxOf(removed, inserted)
   }
-  return ops.maxOfOrNull { it.staggerIndex } ?: 0
+  return ops.filter { it.change != SegmentChange.KEPT }.maxOfOrNull { it.staggerIndex } ?: 0
 }
 
 // Letters of scripts whose glyphs join their neighbours. Splitting these per
@@ -405,6 +388,9 @@ private fun digitValue(c: Char): Int {
 }
 
 private fun containsDigit(text: String): Boolean = text.any { digitValue(it) >= 0 }
+
+// Digits and what goes with them (separators, sign, currency, percent), no letters.
+private fun isNumber(text: String): Boolean = containsDigit(text) && text.none { it.isLetter() }
 
 // Reads the number in a display string: digits in any of the supported sets,
 // "." or "٫" as decimal point, "-" or "−" before the first digit as sign.

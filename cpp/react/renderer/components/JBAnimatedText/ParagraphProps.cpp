@@ -12,153 +12,46 @@
 
 namespace facebook::react {
 
+// ADDED
+// One prop of ours: copied from sourceProps when props are set through setProp (RN's iterator
+// setter), otherwise read from rawProps with its default.
+#define JB_PROP(name, defaultValue)                                    \
+  name(                                                                \
+      ReactNativeFeatureFlags::enableCppPropsIteratorSetter()          \
+          ? sourceProps.name                                           \
+          : convertRawProp(context, rawProps, #name, sourceProps.name, defaultValue))
+// END ADDED
+
 CParagraphProps::CParagraphProps( // EDITED
     const PropsParserContext& context,
     const CParagraphProps& sourceProps, // EDITED
     const RawProps& rawProps)
     : ParagraphProps(context, sourceProps, rawProps), // EDITED
       // ADDED
-      text(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.text
-              : convertRawProp(context, rawProps, "text", sourceProps.text, {})),
-      contentTransitionType(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionType
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionType",
-                    sourceProps.contentTransitionType,
-                    {"none"})),
-      contentTransitionDuration(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionDuration
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionDuration",
-                    sourceProps.contentTransitionDuration,
-                    {0})),
-      contentTransitionDirection(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionDirection
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionDirection",
-                    sourceProps.contentTransitionDirection,
-                    {"auto"})),
-      contentTransitionUnit(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionUnit
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionUnit",
-                    sourceProps.contentTransitionUnit,
-                    {"auto"})),
-      contentTransitionStagger(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionStagger
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionStagger",
-                    sourceProps.contentTransitionStagger,
-                    {0})),
-      contentTransitionScope(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionScope
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionScope",
-                    sourceProps.contentTransitionScope,
-                    {"all"})),
-      contentTransitionMinInterval(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionMinInterval
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionMinInterval",
-                    sourceProps.contentTransitionMinInterval,
-                    {-1})),
-      contentTransitionDelay(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.contentTransitionDelay
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "contentTransitionDelay",
-                    sourceProps.contentTransitionDelay,
-                    {0})),
-      transitionKey(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.transitionKey
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "transitionKey",
-                    sourceProps.transitionKey,
-                    JBTransitionKey{})),
-      revealType(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.revealType
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "revealType",
-                    sourceProps.revealType,
-                    {"none"})),
-      revealDuration(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.revealDuration
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "revealDuration",
-                    sourceProps.revealDuration,
-                    {0})),
-      revealDirection(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.revealDirection
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "revealDirection",
-                    sourceProps.revealDirection,
-                    {"up"})),
-      revealUnit(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.revealUnit
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "revealUnit",
-                    sourceProps.revealUnit,
-                    {"auto"})),
-      revealStagger(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.revealStagger
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "revealStagger",
-                    sourceProps.revealStagger,
-                    {0})),
-      revealDelay(
-          ReactNativeFeatureFlags::enableCppPropsIteratorSetter()
-              ? sourceProps.revealDelay
-              : convertRawProp(
-                    context,
-                    rawProps,
-                    "revealDelay",
-                    sourceProps.revealDelay,
-                    {0}))
+      JB_PROP(text, {}),
+      JB_PROP(contentTransitionType, {"none"}),
+      JB_PROP(contentTransitionDuration, {0}),
+      JB_PROP(contentTransitionDirection, {"auto"}),
+      JB_PROP(contentTransitionUnit, {"auto"}),
+      JB_PROP(contentTransitionStagger, {0}),
+      JB_PROP(contentTransitionScope, {"all"}),
+      JB_PROP(contentTransitionMinInterval, {-1}),
+      JB_PROP(contentTransitionDelay, {0}),
+      JB_PROP(contentTransitionNeighbours, {"jump"}),
+      JB_PROP(transitionKey, JBTransitionKey{}),
+      JB_PROP(changeKey, JBTransitionKey{}),
+      JB_PROP(revealType, {"none"}),
+      JB_PROP(revealDuration, {0}),
+      JB_PROP(revealDirection, {"up"}),
+      JB_PROP(revealUnit, {"auto"}),
+      JB_PROP(revealStagger, {0}),
+      JB_PROP(revealDelay, {0})
 // END ADDED
 {};
+
+// ADDED
+#undef JB_PROP
+// END ADDED
 
 void CParagraphProps::setProp( // EDITED
     const PropsParserContext& context,
@@ -183,7 +76,9 @@ void CParagraphProps::setProp( // EDITED
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionScope);
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionMinInterval);
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionDelay);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionNeighbours);
     RAW_SET_PROP_SWITCH_CASE_BASIC(transitionKey);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(changeKey);
     RAW_SET_PROP_SWITCH_CASE_BASIC(revealType);
     RAW_SET_PROP_SWITCH_CASE_BASIC(revealDuration);
     RAW_SET_PROP_SWITCH_CASE_BASIC(revealDirection);
@@ -206,55 +101,28 @@ folly::dynamic CParagraphProps::getDiffProps(const Props* prevProps) const { // 
   folly::dynamic result = ParagraphProps::getDiffProps(oldProps); // EDITED
 
   // ADDED
-  if (text != oldProps->text) {
-    result["text"] = text;
-  }
-  if (contentTransitionType != oldProps->contentTransitionType) {
-    result["contentTransitionType"] = contentTransitionType;
-  }
-  if (contentTransitionDuration != oldProps->contentTransitionDuration) {
-    result["contentTransitionDuration"] = contentTransitionDuration;
-  }
-  if (contentTransitionDirection != oldProps->contentTransitionDirection) {
-    result["contentTransitionDirection"] = contentTransitionDirection;
-  }
-  if (contentTransitionUnit != oldProps->contentTransitionUnit) {
-    result["contentTransitionUnit"] = contentTransitionUnit;
-  }
-  if (contentTransitionStagger != oldProps->contentTransitionStagger) {
-    result["contentTransitionStagger"] = contentTransitionStagger;
-  }
-  if (contentTransitionScope != oldProps->contentTransitionScope) {
-    result["contentTransitionScope"] = contentTransitionScope;
-  }
-  if (contentTransitionMinInterval != oldProps->contentTransitionMinInterval) {
-    result["contentTransitionMinInterval"] = contentTransitionMinInterval;
-  }
-  if (contentTransitionDelay != oldProps->contentTransitionDelay) {
-    result["contentTransitionDelay"] = contentTransitionDelay;
-  }
+#define JB_DIFF_PROP(name) \
+  if (name != oldProps->name) result[#name] = name
+  JB_DIFF_PROP(text);
+  JB_DIFF_PROP(contentTransitionType);
+  JB_DIFF_PROP(contentTransitionDuration);
+  JB_DIFF_PROP(contentTransitionDirection);
+  JB_DIFF_PROP(contentTransitionUnit);
+  JB_DIFF_PROP(contentTransitionStagger);
+  JB_DIFF_PROP(contentTransitionScope);
+  JB_DIFF_PROP(contentTransitionMinInterval);
+  JB_DIFF_PROP(contentTransitionDelay);
   if (transitionKey != oldProps->transitionKey) {
     // Android re-reads it as a string; equal keys still give equal strings.
     result["transitionKey"] = transitionKey.value.empty() ? folly::dynamic(nullptr) : folly::dynamic(transitionKey.value);
   }
-  if (revealType != oldProps->revealType) {
-    result["revealType"] = revealType;
-  }
-  if (revealDuration != oldProps->revealDuration) {
-    result["revealDuration"] = revealDuration;
-  }
-  if (revealDirection != oldProps->revealDirection) {
-    result["revealDirection"] = revealDirection;
-  }
-  if (revealUnit != oldProps->revealUnit) {
-    result["revealUnit"] = revealUnit;
-  }
-  if (revealStagger != oldProps->revealStagger) {
-    result["revealStagger"] = revealStagger;
-  }
-  if (revealDelay != oldProps->revealDelay) {
-    result["revealDelay"] = revealDelay;
-  }
+  JB_DIFF_PROP(revealType);
+  JB_DIFF_PROP(revealDuration);
+  JB_DIFF_PROP(revealDirection);
+  JB_DIFF_PROP(revealUnit);
+  JB_DIFF_PROP(revealStagger);
+  JB_DIFF_PROP(revealDelay);
+#undef JB_DIFF_PROP
   // END ADDED
 
   return result;

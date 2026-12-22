@@ -1,13 +1,12 @@
 import React from 'react'
-import type { Ref, ForwardRefExoticComponent, RefAttributes } from "react";
-import { forwardRef, useCallback, useMemo, useRef, useState } from "react";
-import { type GestureResponderEvent, processColor } from "react-native";
+import type { ForwardRefExoticComponent, RefAttributes } from "react";
+import { forwardRef, useMemo, useRef, useState } from "react";
+import { type GestureResponderEvent, Platform, processColor } from "react-native";
 // RN 0.85+: ReactNativeViewAttributes removed; we use createViewConfig instead.
 import { createViewConfig } from "react-native/Libraries/NativeComponent/ViewConfig";
-import Touchable from "react-native/Libraries/Components/Touchable/Touchable";
+import usePressability from "react-native/Libraries/Pressability/usePressability";
 // @ts-ignore
 import createReactNativeComponentClass from "react-native/Libraries/Renderer/shims/createReactNativeComponentClass";
-import nullthrows from "nullthrows";
 import type { AnimateableTextProps, ContentTransition, Reveal, RevealType } from "./TextProps";
 import type { Text as IText } from "react-native";
 
@@ -42,9 +41,11 @@ const viewConfig = {
     contentTransitionScope: true,
     contentTransitionMinInterval: true,
     contentTransitionDelay: true,
+    contentTransitionNeighbours: true,
     // Any string / number / boolean / array: normalised natively (TransitionKey.h / .kt), so it
     // can also come from useAnimatedProps.
     transitionKey: true,
+    changeKey: true,
     revealType: true,
     revealDuration: true,
     revealDirection: true,
@@ -59,9 +60,10 @@ const viewConfig = {
   uiViewClassName: "JBAnimatedText",
 } as const;
 
+// Not set: nothing is sent (the native defaults mean "none").
 const toNativeTransitionProps = (transition: ContentTransition | undefined) => {
-  const options =
-    typeof transition === "object" ? transition : { type: transition ?? "none" };
+  if (transition == null) return undefined;
+  const options = typeof transition === "object" ? transition : { type: transition };
   // `roll` is tuned for fast changes: always up, short, one position after another.
   const isRoll = options.type === "roll";
   return {
@@ -74,12 +76,14 @@ const toNativeTransitionProps = (transition: ContentTransition | undefined) => {
     // -1: automatic.
     contentTransitionMinInterval: options.minInterval ?? -1,
     contentTransitionDelay: Math.max(0, options.delay ?? 0),
+    contentTransitionNeighbours: options.neighbours ?? "jump",
   };
 };
 
 const toNativeRevealProps = (reveal: Reveal | undefined) => {
+  if (reveal == null) return undefined;
   const options: Omit<Partial<Exclude<Reveal, string>>, "type"> & { type: RevealType } =
-    typeof reveal === "object" ? reveal : { type: reveal ?? "none" };
+    typeof reveal === "object" ? reveal : { type: reveal };
   const isRoll = options.type === "roll";
   return {
     revealType: options.type,
@@ -101,144 +105,83 @@ const RCTText = createReactNativeComponentClass(
   () => createViewConfig(viewConfig),
 );
 
-const TouchableText = forwardRef<IText, AnimateableTextProps>(
-  (props, forwardedRef) => {
-    const [isHighlighted, setHighlighted] = useState(false);
-    const touchableRef = useRef<Record<string, any>>({});
-    const hasAttachedTouchHandlers = useRef(false);
-    const TouchableWithMixin = Touchable as typeof Touchable & {
-      Mixin: Record<string, () => void>;
-      TOUCH_TARGET_DEBUG: boolean;
+// Press handling, as in RN's <Text>.
+const usePress = (props: AnimateableTextProps) => {
+  const [isHighlighted, setHighlighted] = useState(false);
+  const latest = useRef(props);
+  latest.current = props;
+  const isPressable = isTouchable(props);
+  // Handlers read the latest props, so the config never has to change.
+  const config = useMemo(() => {
+    if (!isPressable) return null;
+    const highlight = (highlighted: boolean) => {
+      if (Platform.OS === "ios" && !latest.current.suppressHighlighting) setHighlighted(highlighted);
     };
-    const attachTouchHandlers = useCallback(() => {
-      if (hasAttachedTouchHandlers.current) return;
-      hasAttachedTouchHandlers.current = true;
+    return {
+      get disabled() {
+        return latest.current.disabled;
+      },
+      get pressRectOffset() {
+        return latest.current.pressRetentionOffset ?? PRESS_RECT_OFFSET;
+      },
+      // Read as "is there a long press handler", so only set when there is one.
+      get onLongPress() {
+        return latest.current.onLongPress;
+      },
+      onPress: (event: GestureResponderEvent) => latest.current.onPress?.(event),
+      onPressIn: (event: GestureResponderEvent) => {
+        highlight(true);
+        latest.current.onPressIn?.(event);
+      },
+      onPressOut: (event: GestureResponderEvent) => {
+        highlight(false);
+        latest.current.onPressOut?.(event);
+      },
+    };
+  }, [isPressable]);
+  const press = usePressability(config);
 
-      for (const key in TouchableWithMixin.Mixin) {
-        if (typeof TouchableWithMixin.Mixin[key] === "function") {
-          touchableRef.current[key] = TouchableWithMixin.Mixin[key].bind(
-            touchableRef.current,
-          );
-        }
-      }
-
-      touchableRef.current.touchableHandleActivePressIn = () => {
-        if (!props.suppressHighlighting && isTouchable(props)) {
-          setHighlighted(true);
-        }
+  const handlers = useMemo(() => {
+    if (!isPressable || press == null) return undefined;
+    const forward =
+      (name: "onResponderGrant" | "onResponderMove" | "onResponderRelease" | "onResponderTerminate") =>
+      (event: GestureResponderEvent) => {
+        press[name](event);
+        latest.current[name]?.(event);
       };
+    return {
+      onClick: press.onClick,
+      onResponderGrant: forward("onResponderGrant"),
+      onResponderMove: forward("onResponderMove"),
+      onResponderRelease: forward("onResponderRelease"),
+      onResponderTerminate: forward("onResponderTerminate"),
+      onResponderTerminationRequest: () =>
+        latest.current.onResponderTerminationRequest?.() ?? press.onResponderTerminationRequest(),
+      onStartShouldSetResponder: () =>
+        latest.current.onStartShouldSetResponder?.() ?? press.onStartShouldSetResponder(),
+    };
+  }, [isPressable, press]);
+  return { handlers, isHighlighted };
+};
 
-      touchableRef.current.touchableHandleActivePressOut = () => {
-        if (!props.suppressHighlighting && isTouchable(props)) {
-          setHighlighted(false);
-        }
-      };
-
-      touchableRef.current.touchableHandlePress = (
-        event: GestureResponderEvent,
-      ) => {
-        props.onPress?.(event);
-      };
-
-      touchableRef.current.touchableHandleLongPress = (
-        event: GestureResponderEvent,
-      ) => {
-        props.onLongPress?.(event);
-      };
-
-      touchableRef.current.touchableGetPressRectOffset = () =>
-        props.pressRetentionOffset ?? PRESS_RECT_OFFSET;
-    }, [hasAttachedTouchHandlers, props, setHighlighted, touchableRef]);
-
-    const responseHandlers = useMemo(() => {
-      if (!isTouchable(props)) return undefined;
-
-      return {
-        onStartShouldSetResponder: (): boolean => {
-          const shouldSet =
-            (props.onStartShouldSetResponder?.() ?? false) ||
-            isTouchable(props);
-
-          if (shouldSet) {
-            attachTouchHandlers();
-          }
-          return shouldSet;
-        },
-        onResponderGrant: (event: GestureResponderEvent) => {
-          nullthrows(touchableRef.current.touchableHandleResponderGrant)?.(
-            event,
-          );
-          props.onResponderGrant?.(event);
-        },
-        onResponderMove: (event: GestureResponderEvent) => {
-          nullthrows(touchableRef.current.touchableHandleResponderMove)?.(
-            event,
-          );
-          props.onResponderMove?.(event);
-        },
-        onResponderRelease: (event: GestureResponderEvent) => {
-          nullthrows(touchableRef.current.touchableHandleResponderRelease)?.(
-            event,
-          );
-          props.onResponderRelease?.(event);
-        },
-        onResponderTerminate: (event: GestureResponderEvent) => {
-          nullthrows(touchableRef.current.touchableHandleResponderTerminate)?.(
-            event,
-          );
-          props.onResponderTerminate?.(event);
-        },
-        onResponderTerminationRequest: (): boolean => {
-          const defaultRequest = nullthrows(
-            touchableRef.current.touchableHandleResponderTerminationRequest,
-          )();
-          return props.onResponderTerminationRequest?.() ?? defaultRequest;
-        },
-      };
-    }, [props, attachTouchHandlers]);
-
-    let selectionColor: (symbol & { __TYPE__: "Color" }) | undefined;
-    if (props.selectionColor != null) {
-      selectionColor = processColor(props.selectionColor) as
-        | (symbol & { __TYPE__: "Color" })
-        | undefined;
-    }
-
-    const { contentTransition, reveal, ...nativeProps } = props;
-    const renderedProps: AnimateableTextProps &
-      ReturnType<typeof toNativeTransitionProps> &
-      ReturnType<typeof toNativeRevealProps> & {
-        ref: Ref<IText>;
-        isHighlighted: boolean;
-        selectionColor: (symbol & { __TYPE__: "Color" }) | undefined;
-      } = {
-      ...nativeProps,
-      ...toNativeTransitionProps(contentTransition),
-      ...toNativeRevealProps(reveal),
+const TouchableText = forwardRef<IText, AnimateableTextProps>((props, ref) => {
+  const { handlers, isHighlighted } = usePress(props);
+  const { contentTransition, reveal, ...nativeProps } = props;
+  return (
+    <RCTText
+      {...nativeProps}
+      {...toNativeTransitionProps(contentTransition)}
+      {...toNativeRevealProps(reveal)}
+      {...handlers}
       // Same default as RN's <Text>; the native default is "clip", which also
       // disables adjustsFontSizeToFit on iOS.
-      ellipsizeMode: props.ellipsizeMode ?? "tail",
-      ...(responseHandlers ?? {}),
-      ref: forwardedRef,
-      isHighlighted,
-      selectionColor,
-    };
-
-    if (isTouchable(props)) {
-      renderedProps.isHighlighted = isHighlighted;
-    }
-
-    if (
-      __DEV__ &&
-      TouchableWithMixin.TOUCH_TARGET_DEBUG &&
-      props.onPress != null
-    ) {
-      renderedProps.style = [props.style, { color: "magenta" }];
-    }
-
-    return <RCTText {...renderedProps} />;
-  },
-);
+      ellipsizeMode={props.ellipsizeMode ?? "tail"}
+      isHighlighted={isHighlighted}
+      selectionColor={props.selectionColor == null ? undefined : processColor(props.selectionColor)}
+      ref={ref}
+    />
+  );
+});
 
 TouchableText.displayName = "TouchableText";
 

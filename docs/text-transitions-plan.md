@@ -325,8 +325,8 @@ mid-transition snaps the current one to its end and starts from there.
 - The text view's size changes instantly (RN layout), so siblings and containers jump unless
   they animate their own layout. With Reanimated `LinearTransition` on the surrounding views
   (toggle in the example's boxed-number demo) the row resizes smoothly around the transition.
-- Colour changes that arrive without a text change during a transition are not reflected by
-  the in-flight segments until it ends (seen only when colour animates independently).
+- Android: style or size changes that arrive without a text change during a transition are not
+  reflected by the in-flight segments until it ends (iOS redraws them, see the 0.19.4 engine pass).
 - Android clips each segment horizontally at its rect, so glyph ink that overhangs a
   neighbour (italics) can be cut during the animation (not at rest).
 - Android < 12 has no blur; Android < 10 and iOS without the RN internals have no transition.
@@ -1056,12 +1056,123 @@ The host ran at load averages 130–660 throughout (other sessions and simulator
   (3) Android lays `.96` out as `96.` in the RTL row (RN's own text, both `<Text>` and ours).
 - Key card and chart auto-scrub behave as before on iOS (frame sheets).
 
+## Code layout cleanup — done (0.19.4)
+
+No behaviour change; files split so each one does one thing, and both platforms have the same
+pieces under matching names:
+
+| Piece | iOS | Android |
+|---|---|---|
+| View: change decisions, roll hold, reveal | `JBAnimatedTextComponentView` | `JBAnimatedTextView` |
+| Props | `CParagraphProps` (C++) | `JBAnimatedTextViewManager` (Kotlin; was Java) → two `TransitionOptions` |
+| Text as RN lays it out | `JBTextSnapshot` (rects, glyph images, layout summary) | `OldText` + the view's `Layout` |
+| Anchor | `JBTextAnchor` (capture, track, run loop observer) | `TextAnchor` |
+| Renderer | `JBTextTransitionAnimator` + `JBTextSegment` | `TextTransitionAnimator` + `TextSegment` |
+| Timing, looks, motion table | `JBTextTransitionTiming.h` | `TextTransitionTiming.kt` |
+
+The fixture formatting helpers (`fixtureDescription…`, `nameOfDecision:` / `fixtureName`) moved
+from the plan files into the tests. `CParagraphProps` reads and diffs our props through two
+local macros (inside `// ADDED`). Verification (before → after, same devices): fixtures 59/59,
+40/40, 41/41, 28/28 on both platforms; parity 27/27 identical and self-test 27/27 on both;
+frame recordings of the `key`, `burst`, `reveal`, `pill`, `axis` and multi-line `numeric`
+cards differ from the old build no more than two recordings of the old build differ from each
+other; stress card memory unchanged (Android native heap median 140–141 MB at the end of
+blur 30 s and roll 90 s, before and after).
+
+## iOS engine pass: speed, timing, correctness (0.19.4)
+
+Same curves, timings and final pixels; less work per change, and fixes for what QA found.
+
+- **Images:** the glyphs of one text that need drawing are drawn into one strip per blur level
+  (`JBTextAtlas`); each layer shows its part through `contentsRect`. One 12 MB cache.
+- **Animations:** segments with the same timeline share their sampled keyframes (`Track`); samples
+  that a straight line already gives are dropped and properties that don't change get none.
+- **Old text reused:** the snapshot a transition ended on is the next one's `from`.
+- **Idle texts:** RN tells every mounted text about every mount transaction. The mutations are read
+  once per transaction, and only texts that change capture an anchor.
+- **Props** are read when a text changes, not on every prop update. JS sends transition / reveal
+  props only when set.
+- **One clock per frame:** every text changed in one run loop turn counts from
+  `[JBTextAnchor changeTime]`. A transition from rest is moved to the commit that shows it
+  (`startAt:`, the container's `timeOffset`), so its set-up time is not cut off its start.
+- **Anchor = layout only** (both platforms): transforms on the view or an ancestor are ignored, so a
+  row that slides or scales carries its leaving glyphs along.
+- **RN's text view is only `hidden`** while segments are on screen. Core Animation still redraws it
+  once per change. Giving it an empty frame meanwhile was tried and dropped: with 40 amounts of
+  three texts it cost more CPU in total (56 vs 49 ms/s on hide, 58 vs 48 on a value change) for
+  2-3 ms less on the start frame. It only paid with 40 texts changing every frame (433 vs 523 ms/s).
+- **Off screen (iOS):** a change more than 100 pt outside the window, before and after it, swaps at
+  once, before any snapshot, and neighbours out there don't glide (RN flattens plain rows, so a
+  visible row's text would claim the siblings of every other row). 40 amounts of three texts in a scroll view, about 8 on
+  screen: 47 -> 28 ms/s of main-thread CPU, start frame 27 -> 12 ms. Reveals are not affected.
+- **Glides of a box:** RN draws a bordered or rounded box with extra layers and removes the background
+  layer's animations on every redraw. So those layers copy the view's glides after each change
+  (`copyGlidesToBox`); with their own, a bordered pill overshot its anchored edge while a change was
+  held. Example: `bench?kind=pill`.
+- **Glides of a `<Text>`** keep its content on the side RN draws it: `textAlign: 'left'` means leading
+  and `'right'` trailing, so both are mirrored in RTL (`contentAnchorOf`). Example: `bench?kind=column`.
+- **A kept glyph that is still moving when a delayed change arrives** (both platforms) finishes its
+  move, and the new one is a `Slide` on top that starts with the change. It used to re-aim at once,
+  ignoring the delay, and crossed glyphs that were still waiting.
+- **Landing:** kept glyphs go straight to their new place when a change lands (both platforms);
+  sliding there put the comma under a digit that had already swapped.
+- **Presses** use `usePressability`, like RN's `<Text>`. The old `Touchable` mixin was never set up:
+  touching a text with `onPress` crashed. Handlers always read the latest props.
+- **Reduce Motion** switched on while a change is held: the held text appears without a roll (iOS).
+- **Restyled mid-transition** (iOS: colour, font size, Dynamic Type, width, alignment): segments are
+  redrawn in place on their own timelines (`redrawFrom:`); leaving ones scale to the new size.
+- **A held change that covers a neighbour** (both platforms): when the text still on screen covers a
+  sibling the new layout put there (by more than 0.25 × its height), the change runs at once.
+  Not with an explicit `minInterval` (texts that change together) or `neighbours: 'glide'` (they
+  wait too). iOS checks after the mount transaction, when every frame is final.
+- **Arabic + digits:** segment rects come from TextKit's enclosing rects; `boundingRect` adds
+  ink room there, which made leaving glyphs start in the wrong order.
+- **`neighbours: 'glide'`** (iOS, `JBNeighbourGlide`): a text registers when it starts, lands or
+  holds a change; `mountingTransactionDidMount:` works out what the transaction moved around it
+  (its Update mutations, up to the first ancestor whose frame didn't change or a scroll view) and
+  gives each an additive `CASpringAnimation` with the roll's spring, delay and hold; right before
+  the commit its start is corrected to the roll's. A neighbour follows one text: one in its row
+  first, then one that glides, then the nearest; one that closes in waits for the stagger. A new
+  glide takes over the ones that haven't started. RN's own background and border layers resize
+  along. Horizontal only.
+- **`changeKey`** (iOS): a new value is a text change even with the same `text`.
+- **Explicit `minInterval`** (iOS) keeps the transition on screen until the interval is over
+  (`minimumDuration`), so RN's text never shows a held value early. It also holds changes that arrive in the running transition's delay,
+  so texts that run as one wave take the next change together. Automatic ones still join.
+- **Kept digits take their turn** (both platforms): `64,000 → 0` left-aligned or centred slid the
+  kept `0` over digits that hadn't left yet. A kept run that moves over removed glyphs now starts at
+  `base + position × step`, the position its first glyph has in the wave; a run that makes room, or
+  doesn't move, starts at `base` as before. Known at both ends, so a text next to it (the decimals)
+  can use the same delay and move along as one block. For a text that gets longer, an arrival waits
+  up to 140 ms for the kept digit that slides out of its place (until 20% of it is still covered). The automatic `minInterval` counts
+  from the last start, so it is longer for these changes. Frames: `bench?kind=wave` (and `gap=60`
+  for changes that interrupt each other).
+- **Texts in step** (iOS): two clocks were left. Each held change had its own timer and counted from
+  when it fired; now one release shows all that are due and counts from the due time. And a text that
+  started from rest counted from the commit while one re-aimed in the same pass counted from the
+  change; now both count from the change. `bench?kind=pair`: 158 of 1,020 frames out of step before, 0
+  after. Known: a neighbour that closes in on a *held* change waits for the running transition's
+  stagger spread, not the held one's (it isn't known yet).
+- **Numbers with `blur` / `fade`** (both platforms) keep digits by place value, like numeric, instead
+  of the longest common subsequence, which kept the first `0` of `43,000 → 0`.
+- **Glides never clip a `<Text>`** (iOS): only position moves, unless it draws a background or border
+  and kept its own text.
+- **Arrivals let a kept digit pass** (both platforms): the wait above only looked at the moment the
+  arrival was due. With a short stagger (18.75 ms) the kept `0` of `0 → 64,000` got there later and
+  slid over digits that had just appeared (6–7 frames). It now waits until the digit has passed, still
+  140 ms at most. `bench?kind=pair&transition=blur&stagger=18.75&gap=345`: no overlap when the number
+  gets longer, 2 frames at most when it gets shorter. Smaller overlaps (12%, 6%) or a longer cap
+  (200 ms) were no better.
+- **Tried and dropped: each blur level made from the one before** (iOS). Half the convolutions for
+  `blur` (40 texts: 29.6 → 21.5 ms), but slower for `roll`, whose light blur has one kernel for all
+  levels and so one shared image: three images instead (120 texts, `bench?kind=toggle&count=120`:
+  drawing 21.1 → 25.3 ms; Malaa's longest hide frame about 40 → 45 ms).
+
 ## Housekeeping (separate small PRs)
 
 - Exclude `android/build` from the npm package (`files` → `!android/build`), ~768 KB.
 - Podspec `s.source` points to `JonnyBurger/…`; should be `axelra-ag/…`.
 - Remove the no-op `Animated.addWhitelistedNativeProps` on Reanimated 4 (keep for 3).
-- `TouchableText` stale closure: `attachTouchHandlers` binds `props.onPress` once.
 - README: tighten `peerDependencies` to match the compatibility table.
 
 ## Risks

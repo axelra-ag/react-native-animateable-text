@@ -86,7 +86,9 @@ extern const JBTextLayoutSummary JBTextLayoutSummaryEmpty;
 @property (nonatomic, readonly) NSRange newRange;
 /// Position of a Removed/Inserted op in logical order, counted from the first changed
 /// position (unchanged positions in between count too). A Removed and the Inserted that
-/// replaces it share a position. 0 for Kept. Its start is delayed by index × stagger.
+/// replaces it share a position. Its start is delayed by index × stagger. Kept ops have the
+/// position of the first one in their run (0 before the first change): a run that moves over
+/// removed segments takes its turn there, as one block.
 @property (nonatomic, readonly) NSInteger staggerIndex;
 @end
 
@@ -95,7 +97,7 @@ extern const JBTextLayoutSummary JBTextLayoutSummaryEmpty;
 /// 1: content moves up (counting up), -1: moves down.
 @property (nonatomic, readonly) NSInteger direction;
 
-/// Largest staggerIndex in `ops`.
+/// Largest staggerIndex of a Removed/Inserted op.
 @property (nonatomic, readonly) NSInteger maxStaggerIndex;
 
 + (JBTextTransitionMode)modeFromString:(NSString *)value;
@@ -136,8 +138,6 @@ extern const JBTextLayoutSummary JBTextLayoutSummaryEmpty;
                                      isWaitingToStart:(BOOL)isWaitingToStart
                                         hasHeldChange:(BOOL)hasHeldChange
                                             isTooSoon:(BOOL)isTooSoon;
-/// Fixture name: instant, start, hold, join or land.
-+ (NSString *)nameOfDecision:(JBTextChangeDecision)decision;
 
 /// Whether a change (or, with `isReveal`, the reveal) cross-fades the whole text instead of
 /// animating per segment: truncation in the old or the new text; with `adjustsFontSizeToFit`,
@@ -151,11 +151,6 @@ extern const JBTextLayoutSummary JBTextLayoutSummaryEmpty;
          adjustsFontSizeToFit:(BOOL)adjustsFontSizeToFit
                     oldLayout:(JBTextLayoutSummary)oldLayout
                     newLayout:(JBTextLayoutSummary)newLayout;
-
-/// Fixture format: "=kept -removed +inserted", spaces inside segments as "␠".
-- (NSString *)fixtureDescriptionWithOldText:(NSString *)oldText newText:(NSString *)newText;
-/// Fixture format: staggerIndex of every Removed/Inserted op in order, "∅" when there is none.
-- (NSString *)staggerFixtureDescription;
 @end
 
 NS_ASSUME_NONNULL_END

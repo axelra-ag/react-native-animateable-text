@@ -96,6 +96,13 @@ internal object TextTransitionTiming {
    */
   const val MIN_LAND_WINDOW_MS = 50L
 
+  /**
+   * In a wave, an arriving segment waits up to this for a kept one that slides out of its place,
+   * until no more than [CLEARED_OVERLAP] of the narrower one is covered.
+   */
+  const val MAX_CLEARING_WAIT_MS = 140L
+  const val CLEARED_OVERLAP = 0.2f
+
   private fun clamp01(value: Float) = min(1f, max(0f, value))
 
   /** From wherever it is: drift by [drift], shrink to [minScale], fade out, blur in. */

@@ -8,6 +8,27 @@ import org.junit.Test
 class TextTransitionPlanTest {
   private fun fromFixture(value: String) = if (value == "∅") "" else value
 
+  /** "=kept -removed +inserted", spaces inside segments as "␠". */
+  private fun describeOps(plan: TextTransitionPlan, oldText: String, newText: String): String =
+      plan.ops.joinToString(" ") { op ->
+        val segment =
+            when (op.change) {
+              SegmentChange.INSERTED -> newText.substring(op.newRange!!)
+              else -> oldText.substring(op.oldRange!!)
+            }
+        val prefix =
+            when (op.change) {
+              SegmentChange.KEPT -> "="
+              SegmentChange.REMOVED -> "-"
+              SegmentChange.INSERTED -> "+"
+            }
+        prefix + segment.replace(" ", "␠")
+      }
+
+  /** staggerIndex of every REMOVED/INSERTED (or KEPT) op in order, "∅" when there is none. */
+  private fun describeStagger(plan: TextTransitionPlan, kept: Boolean): String =
+      plan.ops.filter { (it.change == SegmentChange.KEPT) == kept }.joinToString(" ") { it.staggerIndex.toString() }.ifEmpty { "∅" }
+
   @Test
   fun matchesSharedFixtures() {
     val fixtures = File("../fixtures/text-transitions.tsv")
@@ -36,9 +57,13 @@ class TextTransitionPlanTest {
                 TextTransitionScope.fromString(modeAndUnit.getOrNull(2)))
           }
       val direction = if (plan.direction > 0) "up" else "down"
-      val ops = plan.fixtureDescription(oldText, newText)
-      val stagger = plan.staggerFixtureDescription()
-      val expectedStagger = columns.getOrElse(6) { "(missing)" }
+      val ops = describeOps(plan, oldText, newText)
+      var stagger = describeStagger(plan, false)
+      var expectedStagger = columns.getOrElse(6) { "(missing)" }
+      if (columns.size > 7) {
+        stagger += " | " + describeStagger(plan, true)
+        expectedStagger += " | " + columns[7]
+      }
       total++
       if (direction != columns[4] || ops != columns[5] || stagger != expectedStagger) {
         failures.add(

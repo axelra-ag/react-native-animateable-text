@@ -24,3 +24,29 @@ declare module 'react-native/Libraries/NativeComponent/ViewConfig' {
         partialViewConfig: T,
     ): T;
 }
+
+// The hook RN's own <Text> and <Pressable> use.
+declare module 'react-native/Libraries/Pressability/usePressability' {
+    import type { GestureResponderEvent, Insets } from 'react-native';
+
+    type Handler = (event: GestureResponderEvent) => void;
+
+    export default function usePressability(
+        config: {
+            readonly disabled?: boolean | null;
+            readonly pressRectOffset?: Insets | null;
+            readonly onLongPress?: Handler | null;
+            onPress?: Handler;
+            onPressIn?: Handler;
+            onPressOut?: Handler;
+        } | null,
+    ): null | {
+        onClick: Handler;
+        onResponderGrant: Handler;
+        onResponderMove: Handler;
+        onResponderRelease: Handler;
+        onResponderTerminate: Handler;
+        onResponderTerminationRequest: () => boolean;
+        onStartShouldSetResponder: () => boolean;
+    };
+}

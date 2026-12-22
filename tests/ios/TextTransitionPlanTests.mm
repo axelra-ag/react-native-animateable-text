@@ -9,6 +9,30 @@ static NSString *fromFixture(NSString *value)
   return [value isEqualToString:@"∅"] ? @"" : value;
 }
 
+// "=kept -removed +inserted", spaces inside segments as "␠".
+static NSString *describeOps(JBTextTransitionPlan *plan, NSString *oldText, NSString *newText)
+{
+  NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+  for (JBTextTransitionOp *op in plan.ops) {
+    NSString *segment = op.change == JBTextSegmentChangeInserted ? [newText substringWithRange:op.newRange]
+                                                                  : [oldText substringWithRange:op.oldRange];
+    NSString *prefix = op.change == JBTextSegmentChangeKept ? @"=" : op.change == JBTextSegmentChangeRemoved ? @"-" : @"+";
+    [tokens addObject:[prefix stringByAppendingString:[segment stringByReplacingOccurrencesOfString:@" "
+                                                                                          withString:@"␠"]]];
+  }
+  return [tokens componentsJoinedByString:@" "];
+}
+
+// staggerIndex of every Removed/Inserted op in order, "∅" when there is none.
+static NSString *describeStagger(JBTextTransitionPlan *plan, BOOL kept)
+{
+  NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+  for (JBTextTransitionOp *op in plan.ops) {
+    if ((op.change == JBTextSegmentChangeKept) == kept) [tokens addObject:[NSString stringWithFormat:@"%ld", (long)op.staggerIndex]];
+  }
+  return tokens.count > 0 ? [tokens componentsJoinedByString:@" "] : @"∅";
+}
+
 int main(int argc, const char *argv[])
 {
   @autoreleasepool {
@@ -42,9 +66,13 @@ int main(int argc, const char *argv[])
                                                       scopeFromString:modeAndUnit.count > 2 ? modeAndUnit[2] : @"all"]];
       }
       NSString *direction = plan.direction > 0 ? @"up" : @"down";
-      NSString *ops = [plan fixtureDescriptionWithOldText:oldText newText:newText];
-      NSString *stagger = [plan staggerFixtureDescription];
+      NSString *ops = describeOps(plan, oldText, newText);
+      NSString *stagger = describeStagger(plan, NO);
       NSString *expectedStagger = columns.count > 6 ? columns[6] : @"(missing)";
+      if (columns.count > 7) {
+        stagger = [NSString stringWithFormat:@"%@ | %@", stagger, describeStagger(plan, YES)];
+        expectedStagger = [NSString stringWithFormat:@"%@ | %@", expectedStagger, columns[7]];
+      }
       total++;
       if (![direction isEqualToString:columns[4]] || ![ops isEqualToString:columns[5]] ||
           ![stagger isEqualToString:expectedStagger]) {
