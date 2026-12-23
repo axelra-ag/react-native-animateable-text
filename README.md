@@ -164,9 +164,22 @@ Text changes can animate natively, without per-frame JS (types and defaults: `sr
 ```
 
 - `contentTransition`: how a text change animates (`type`, `duration`, `direction`, `unit`,
-  `stagger`, `scope` and `minInterval` for `roll`, `delay`). Off (`'none'`) by default.
+  `stagger`, `scope`, `minInterval`, `delay`). Off (`'none'`) by default.
   `neighbours: 'glide'` (iOS) slides the views around the text to their new place with the same
   timing, instead of jumping, when the change resizes it. Layout is final from the first frame.
+- `scope`: which characters animate, for every type. `changed` (default): only what changed, the
+  rest stays or slides to its new place. `all` (default for `roll`): every character, unchanged
+  ones too. `numbers`: like `all`, but a label that stays the same (`SAR `, `%`) keeps still.
+  Add `stagger` to run through them one by one:
+
+  ```tsx
+  contentTransition="blur" // 1,234 -> 1,934: only the 2 blurs into a 9
+  contentTransition={{ type: 'blur', scope: 'all', stagger: 30 }} // every digit, start to end
+  ```
+
+- `minInterval`: how long a new change waits for the running one. With `roll`, `all` or `numbers`
+  it waits until that one has landed, then animates once to the latest text, so fast changes stay
+  readable; with only changed characters it doesn't wait. `0` turns waiting off.
 - `import { PlainAnimateableText } from 'react-native-animateable-text'` when the text only changes
   through props: the same component without Reanimated's wrapper (no `animatedProps`, animated
   styles or layout animations), so it mounts faster.

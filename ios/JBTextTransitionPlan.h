@@ -16,7 +16,6 @@ typedef NS_ENUM(NSInteger, JBTextTransitionMode) {
   JBTextTransitionModeBlur,
   JBTextTransitionModeFade,
   /// Numeric's segmentation and slots with its own look (short rise, no shrink, staggered).
-  /// Which segments are replaced on a change is its scope (default: all of them).
   JBTextTransitionModeRoll,
 };
 
@@ -30,13 +29,14 @@ typedef NS_ENUM(NSInteger, JBTextTransitionUnit) {
   JBTextTransitionUnitWhole,
 };
 
-/// Roll only: which segments are replaced on a change.
+/// Which segments are replaced on a change. JS sends `all` for roll and `changed` for the other
+/// types unless told otherwise.
 typedef NS_ENUM(NSInteger, JBTextTransitionScope) {
   /// Every segment, unchanged ones too.
   JBTextTransitionScopeAll = 0,
   /// The number: everything but a shared non-digit prefix and suffix (labels like "SAR ").
   JBTextTransitionScopeNumbers,
-  /// Only segments that changed (what numeric does).
+  /// Only segments that changed.
   JBTextTransitionScopeChanged,
 };
 
@@ -54,7 +54,7 @@ typedef NS_ENUM(NSInteger, JBTextChangeDecision) {
   JBTextChangeDecisionInstant = 0,
   /// Runs contentTransition with its own clock (stagger wave, delay); retargets a running one.
   JBTextChangeDecisionStart,
-  /// Roll throttle: the segments keep showing the old text until the running transition has
+  /// Minimum interval: the segments keep showing the old text until the running transition has
   /// landed, then one transition (the held change's, which is allowed) runs to the latest text.
   JBTextChangeDecisionHold,
   /// The running transition is still in its delay: re-aim it at the new text, keep its start.

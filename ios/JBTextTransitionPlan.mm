@@ -242,7 +242,7 @@ NSArray<JBTextTransitionOp *> *lcsOps(const std::vector<Segment> &oldSegments, c
   return ops;
 }
 
-const size_t kMaxLcsSegments = 400;
+const size_t kMaxSegments = 400;
 
 // Positions in logical order: a Kept op is one position; a run of Removed ops followed by
 // Inserted ops shares positions, aligned at the run's trailing end when more were removed
@@ -388,14 +388,13 @@ static BOOL JBIsUnscaled(CGFloat scale)
     JBTextTransitionPlan *plan = [self wholeTextPlanFromText:oldText toText:newText];
     return [[self alloc] initWithOps:plan.ops direction:resolvedDirection];
   }
-  // Blur and fade: numbers keep their digits by place too, other texts the longest common part.
-  if ([self isNumericMode:mode] || (isNumber(oldText) && isNumber(newText))) {
-    return [[self alloc] initWithOps:numericOps(oldSegments, newSegments,
-                                             mode == JBTextTransitionModeRoll ? scope : JBTextTransitionScopeChanged)
-                           direction:resolvedDirection];
-  }
-  if (oldSegments.size() > kMaxLcsSegments || newSegments.size() > kMaxLcsSegments) {
+  BOOL isNumeric = [self isNumericMode:mode];
+  if (!isNumeric && (oldSegments.size() > kMaxSegments || newSegments.size() > kMaxSegments)) {
     return [self wholeTextPlanFromText:oldText toText:newText];
+  }
+  // Blur and fade: numbers keep their digits by place too, other texts the longest common part.
+  if (isNumeric || scope != JBTextTransitionScopeChanged || (isNumber(oldText) && isNumber(newText))) {
+    return [[self alloc] initWithOps:numericOps(oldSegments, newSegments, scope) direction:resolvedDirection];
   }
   return [[self alloc] initWithOps:lcsOps(oldSegments, newSegments) direction:resolvedDirection];
 }

@@ -101,10 +101,10 @@ function SettingsCard({ settings, onChange }: { settings: Settings; onChange: (s
           format={(value) => (value < 0 ? 'default' : `${value} ms`)}
         />
       </SettingRow>
-      <SettingRow label="scope (roll only: what rolls on a change)">
+      <SettingRow label="scope (which characters animate on a change)">
         <Segmented options={SCOPES} value={settings.scope} onChange={(scope) => onChange({ ...settings, scope })} />
       </SettingRow>
-      <SettingRow label="min interval (roll only: time between two rolls; faster changes are held back)">
+      <SettingRow label="min interval (time between two transitions; faster changes are held back)">
         <Segmented
           options={MIN_INTERVALS}
           value={settings.minInterval}

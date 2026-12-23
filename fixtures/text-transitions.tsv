@@ -1,12 +1,12 @@
 # Shared fixtures for the text transition plan (iOS JBTextTransitionPlan, Android TextTransitionPlan).
 # Columns (tab-separated): mode[:unit[:scope]], direction option, old text, new text, expected direction (up|down), expected ops, expected stagger[, expected kept].
-# Unit is auto (default), word or whole. Scope (roll only) is all (default), numbers or changed.
+# Unit is auto (default), word or whole. Scope is all, numbers or changed; default as in JS: all for roll, changed for the others.
 # Ops in logical order: =kept -removed +inserted. A space inside a segment is written as ␠. Empty text is written as ∅.
 # Stagger: the stagger index of every -removed/+inserted op in order (∅ when nothing changed): its position in logical
 # order counted from the first changed position. A removed segment and the one replacing it share a position.
 # Kept (optional): the position of every =kept op in order: the first one of its run (0 before the first change).
-# roll uses numeric's slots; scope all replaces every segment, numbers everything but a shared non-digit
-# prefix/suffix, changed only what changed. JS sends direction "up" for it unless told otherwise.
+# roll uses numeric's slots. Scope all replaces every segment, numbers everything but a shared non-digit
+# prefix/suffix, changed only what changed; every type uses numeric's slots with all and numbers. JS sends direction "up" for it unless told otherwise.
 # blur and fade use numeric's slots too when both texts are numbers (digits, no letters).
 # reveal:<type>[:unit] is the reveal plan (revealPlanForText / TextTransitionPlan.reveal): old text is always ∅,
 # every segment is inserted, stagger counts from the first segment. Direction is up or down; anything else is up.
@@ -80,3 +80,15 @@ blur	auto	35,000	43,000	up	-3 +4 -5 +3 =, =0 =0 =0	0 0 1 1	2 2 2 2
 fade	auto	-5.5%	12.5%	up	-- +1 -5 +2 =. =5 =%	0 0 1 1	2 2 2
 blur	auto	٣٥٬٠٠٠	٤٣٬٠٠٠	up	-٣ +٤ -٥ +٣ =٬ =٠ =٠ =٠	0 0 1 1	2 2 2 2
 blur	auto	SAR 43,000	SAR 0	down	=S =A =R =␠ -4 -3 -, =0 -0 -0	0 1 2 4 5	0 0 0 0 3
+numeric:auto:all	up	1,234	1,934	up	-1 +1 -, +, -2 +9 -3 +3 -4 +4	0 0 1 1 2 2 3 3 4 4
+numeric:auto:all	auto	950	1,250	up	+1 +, -9 +2 -5 +5 -0 +0	0 1 2 2 3 3 4 4
+numeric:auto:numbers	auto	SAR 12.50	SAR 12.75	up	=S =A =R =␠ -1 +1 -2 +2 -. +. -5 +7 -0 +5	0 0 1 1 2 2 3 3 4 4
+blur:auto:all	auto	1,234	1,934	up	-1 +1 -, +, -2 +9 -3 +3 -4 +4	0 0 1 1 2 2 3 3 4 4
+blur:auto:all	auto	407.55	*****	up	-4 -0 +* -7 +* -. +* -5 +* -5 +*	0 1 1 2 2 3 3 4 4 5 5
+blur:auto:numbers	auto	12.50%	12.75%	up	-1 +1 -2 +2 -. +. -5 +7 -0 +5 =%	0 0 1 1 2 2 3 3 4 4
+blur:auto:all	auto	abc	abd	up	-a +a -b +b -c +d	0 0 1 1 2 2
+fade:auto:all	auto	.50	.75	up	-. +. -5 +7 -0 +5	0 0 1 1 2 2
+fade:auto:all	auto	١٢٫٥٠	١٣٫٥٠	up	-١ +١ -٢ +٣ -٫ +٫ -٥ +٥ -٠ +٠	0 0 1 1 2 2 3 3 4 4
+fade:auto:all	auto	∅	.89	up	+. +8 +9	0 1 2
+blur:word:all	auto	Hello world	Hello there	up	-Hello +Hello -␠ +␠ -world +there	0 0 1 1 2 2
+blur:whole:all	auto	5	3	down	-5 +3	0 0

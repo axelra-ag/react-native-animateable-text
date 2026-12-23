@@ -55,20 +55,22 @@ touching transition code and update it when a decision changes.
   transition runs once, to the latest text). Example: `only=burst` card.
 
 - `roll` is for values that change quickly (chart scrubbing, sliders). It uses `numeric`'s
-  segmentation, slots, caps and fallbacks (`isNumericMode:` / `isNumeric`). `scope` (roll only)
-  picks what is replaced on a change: `all` (default) every segment, unchanged ones too;
+  segmentation, slots, caps and fallbacks (`isNumericMode:` / `isNumeric`). `scope`
+  (every type) picks what is replaced on a change: `all` every segment, unchanged ones too;
   `numbers` everything but a shared non-digit prefix/suffix (`SAR ` stays put); `changed` only
-  what changed (numeric's diff). It has its own row in
+  what changed. JS defaults: `all` for `roll`, `changed` for the others; native never looks at the
+  type. With `all` / `numbers`, `blur` and `fade` use numeric's slots for every text (not the
+  longest common subsequence), also over several lines. `roll` has its own row in
   the motion table: rise 0.25 × line height (≈ 0.3 em), no shrink, light blur. JS defaults for
   `roll`: `direction: 'up'`, `duration: 200`, `stagger: 30`.
-- `roll` is throttled: a change that arrives before the previous roll has landed is held back
-  (the segments keep showing the old text while RN already has the new one), and one roll to
+- Minimum interval: a change that arrives before the previous transition has landed is held back
+  (the segments keep showing the old text while RN already has the new one), and one transition to
   the latest text runs when the wait is up; the last change is always shown. The wait is
-  `minInterval` (ms; `0` = off) or, by default, the roll's stagger spread + 0.65 × duration
-  (`minIntervalFactor` in the motion table). iOS: `isTooSoonForNextTransition` /
+  `minInterval` (ms, every type; `0` = off) or, with the native value -1, the stagger spread +
+  0.65 × duration (`landingTimeFor` / `landingTime`). JS sends -1 by default for `roll` and for
+  scope `all` / `numbers`, 0 otherwise. iOS: `isTooSoonForNextTransition` /
   `holdChangeWithViewOffset:` / `showHeldChange` in the component view (timer); Android:
-  `heldChange` in `onDraw` (`applyChanges`). Other
-  types are not throttled.
+  `heldChange` in `onDraw` (`applyChanges`).
 - **Whole-text fallback** only when RN's layout says so: the old or the new text is truncated
   (`numberOfLines`: ellipsis, clipped lines, a line cut at the edge), or scaled by
   `adjustsFontSizeToFit` (scale ≠ 1), or (numeric/roll, unit not `whole`, changes only) either
@@ -89,7 +91,7 @@ touching transition code and update it when a decision changes.
   text and keeps the original start (animators: `_transitionStart` / `transitionStartMs`;
   `isWaitingToStart`). Later changes get their own delay. With `transitionKey`, a change that
   doesn't animate ignores the delay (instant from rest; joins a transition still in its
-  delay; otherwise lands it, see "Land and stop"). The roll throttle doesn't hold a change while the
+  delay; otherwise lands it, see "Land and stop"). The minimum interval doesn't hold a change while the
   transition is in its delay (it re-aims instead), and its wait counts from the transition's
   start (after the delay). Two nodes side by side (Malaa's integer + decimals) read as one
   wave when the second's `delay` is the first's positions × its (capped) stagger step.

@@ -66,15 +66,16 @@ const toNativeTransitionProps = (transition: ContentTransition | undefined) => {
   const options = typeof transition === "object" ? transition : { type: transition };
   // `roll` is tuned for fast changes: always up, short, one position after another.
   const isRoll = options.type === "roll";
+  const scope = options.scope ?? (isRoll ? "all" : "changed");
   return {
     contentTransitionType: options.type,
     contentTransitionDuration: options.duration ?? (isRoll ? 200 : 0),
     contentTransitionDirection: options.direction ?? (isRoll ? "up" : "auto"),
     contentTransitionUnit: options.unit ?? "auto",
     contentTransitionStagger: options.stagger ?? (isRoll ? 30 : 0),
-    contentTransitionScope: options.scope ?? "all",
-    // -1: automatic.
-    contentTransitionMinInterval: options.minInterval ?? -1,
+    contentTransitionScope: scope,
+    // -1: until the running transition has landed.
+    contentTransitionMinInterval: options.minInterval ?? (isRoll || scope !== "changed" ? -1 : 0),
     contentTransitionDelay: Math.max(0, options.delay ?? 0),
     contentTransitionNeighbours: options.neighbours ?? "jump",
   };

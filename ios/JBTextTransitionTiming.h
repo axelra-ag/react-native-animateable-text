@@ -17,6 +17,8 @@ namespace jbtext {
 
 constexpr CGFloat kDefaultDuration = 0.5;
 constexpr CGFloat kSettleOmegaTime = 9.23; // (1 + x) e^-x < 0.001
+// Of the duration: a segment is ~90% settled, it reads as landed.
+constexpr CGFloat kLandedFactor = 0.65;
 // Segments already leaving when a new change arrives hurry out over this, with this much of
 // their drift.
 constexpr CGFloat kHurryDuration = 0.15;
@@ -48,10 +50,6 @@ struct Motion {
   // An arriving segment that is replaced while still fainter than this hands its timeline to
   // its replacement instead of leaving, so values that change every frame still get to show.
   CGFloat takeoverOpacity;
-  // How long a segment needs to (nearly) settle, of the duration; 0: no minimum interval.
-  // With one, a change that arrives before the previous transition has landed (stagger
-  // spread + this) is held back and the latest one is shown when it has.
-  CGFloat minIntervalFactor;
 
   bool hasBlur() const { return blurScale > 0; }
 };
@@ -60,14 +58,14 @@ inline Motion motionForMode(JBTextTransitionMode mode)
 {
   switch (mode) {
     case JBTextTransitionModeNumeric:
-      return {0.5, 0.7, 1, 0, 0};
+      return {0.5, 0.7, 1, 0};
     case JBTextTransitionModeRoll:
-      // 0.25 × line height ≈ 0.3 em. 0.65 × duration: a segment is ~90% settled.
-      return {0.25, 1, 0.2, 0.9, 0.65};
+      // 0.25 × line height ≈ 0.3 em.
+      return {0.25, 1, 0.2, 0.9};
     case JBTextTransitionModeBlur:
-      return {0, 1, 1, 0, 0};
+      return {0, 1, 1, 0};
     default:
-      return {0, 1, 0, 0, 0};
+      return {0, 1, 0, 0};
   }
 }
 
@@ -100,10 +98,10 @@ inline CGFloat durationForTotalTime(CGFloat totalTime)
   return MAX(0.001, totalTime) * 2 * M_PI / kSettleOmegaTime;
 }
 
-/// How long a segment of `mode` needs to (nearly) settle; 0: the mode has no minimum interval.
-inline CGFloat settleTimeFor(JBTextTransitionMode mode, CGFloat duration)
+/// How long a segment needs to land.
+inline CGFloat landingTimeFor(CGFloat duration)
 {
-  return motionForMode(mode).minIntervalFactor * orDefaultDuration(duration);
+  return kLandedFactor * orDefaultDuration(duration);
 }
 
 inline CGFloat hurryDurationFor(CGFloat duration)

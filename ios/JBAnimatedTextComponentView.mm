@@ -457,14 +457,13 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
 }
 
 // contentTransitionMinInterval: < 0 automatic (the transition has landed: its stagger spread
-// plus a segment's settle time), 0 off, > 0 that long. Counted from the transition's start
+// plus a segment's landing time), 0 off, > 0 that long. Counted from the transition's start
 // (after its delay).
 - (CGFloat)minimumInterval
 {
   const JBTransitionOptions &options = _changeOptions;
-  CGFloat settleTime = jbtext::settleTimeFor(options.mode, options.duration);
-  if (settleTime <= 0 || options.minInterval == 0) return 0;
-  return options.minInterval > 0 ? options.minInterval : _animator.lastStaggerSpread + settleTime;
+  if (options.minInterval >= 0) return options.minInterval;
+  return _animator.lastStaggerSpread + jbtext::landingTimeFor(options.duration);
 }
 
 - (void)holdChangeWithViewOffset:(CGPoint)viewOffset

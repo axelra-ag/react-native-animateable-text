@@ -51,8 +51,8 @@ type ContentTransition =
       direction?: 'auto' | 'up' | 'down'; // default auto, roll up
       unit?: 'auto' | 'word' | 'whole';
       stagger?: number;             // ms; default 0, roll 30; spread capped at 300 ms
-      scope?: 'all' | 'numbers' | 'changed'; // roll only; default all
-      minInterval?: number;         // ms, roll only; default automatic, 0 off
+      scope?: 'all' | 'numbers' | 'changed'; // default changed (roll: all)
+      minInterval?: number;         // ms; default 0 (roll, scope all / numbers: automatic)
       delay?: number;               // ms; default 0 (see "contentTransition delay")
     };
 
@@ -426,7 +426,7 @@ contentTransition="roll"
   blur 0.2 × numeric's. Leaving glyphs go up and fade, arriving ones rise from below. Same
   spring; at 200 ms a segment is ~90% settled after 125 ms.
 - **Plan**: numeric's segmentation and slots (shared non-digit prefix/suffix, the rest aligned
-  from the trailing end), caps and fallbacks. `scope` (roll only) picks what is replaced on a
+  from the trailing end), caps and fallbacks. `scope` (later opened to every type) picks what is replaced on a
   change: `all` (default) every slot, unchanged ones too; `numbers` every slot but the shared
   prefix/suffix (`SAR ` stays put); `changed` only what changed (numeric's diff).
 - **`stagger`** (ms, every type; default 0, 30 for roll): each changed position starts
@@ -440,7 +440,7 @@ contentTransition="roll"
   have started leaving hurry out; ones still waiting keep their schedule; kept ones re-aim at
   once. An arriving segment replaced before it showed (still waiting, or fainter than
   `takeoverOpacity`, roll only: 0.9) hands its timeline to its replacement.
-- **Throttle** (roll only): a change that arrives before the previous roll has landed is held
+- **Throttle** (later: every type with scope `all` / `numbers` too): a change that arrives before the previous roll has landed is held
   back; one roll to the latest text runs when the wait is up, and the last change is always
   shown. Wait: `minInterval` ms (`0` = off), by default the roll's stagger spread +
   0.65 × duration (≈ 130 ms for one digit, 350–450 ms for a whole amount). Tried first without

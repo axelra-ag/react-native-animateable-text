@@ -502,14 +502,10 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
     }
     if (!reaims) {
       // Minimum interval: automatic is "this transition has landed" (its stagger spread plus a
-      // segment's settle time). Counted from the transition's start (after its delay).
-      val settleTime = TextTransitionTiming.settleTime(options.mode, duration)
+      // segment's landing time). Counted from the transition's start (after its delay).
       nextRetargetMs =
-          when {
-            settleTime <= 0 || options.minIntervalSeconds == 0.0 -> baseMs
-            options.minIntervalSeconds > 0 -> baseMs + (options.minIntervalSeconds * 1000).roundToLong()
-            else -> lastStartMs + (settleTime * 1000).toLong()
-          }
+          if (options.minIntervalSeconds >= 0) baseMs + (options.minIntervalSeconds * 1000).roundToLong()
+          else lastStartMs + (TextTransitionTiming.landingTime(duration) * 1000).toLong()
     }
 
     // Leaving segments stay at their own x, so when the width changes an arrival can land on an

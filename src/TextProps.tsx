@@ -23,11 +23,13 @@ export type ContentTransitionDirection = "auto" | "up" | "down";
 export type ContentTransitionUnit = "auto" | "word" | "whole";
 
 /**
- * `roll` only: which characters roll when the text changes.
+ * Which characters animate when the text changes, for every type.
  * - `all`: every character, unchanged ones too.
- * - `numbers`: the number rolls as a whole (unchanged digits too); a label that stays the
- *   same before or after it (`SAR `, `%`, ` ر.س`) stays put.
+ * - `numbers`: the whole number, unchanged digits too; a label that stays the same before or
+ *   after it (`SAR `, `%`, ` ر.س`) stays put.
  * - `changed`: only the characters that changed.
+ *
+ * `scope` picks the characters, `stagger` makes them go one by one.
  */
 export type ContentTransitionScope = "all" | "numbers" | "changed";
 
@@ -35,11 +37,13 @@ export type ContentTransitionScope = "all" | "numbers" | "changed";
  * Animates the text natively whenever `text` changes.
  * - `numeric`: changed characters blur and slide vertically (SwiftUI `numericText`).
  * - `roll`: characters rise a short way and fade, one after another in reading order.
- *   `scope` picks which ones: all of them (default), the number only, or only what changed.
  *   Made for values that change quickly (chart scrubbing, sliders). Defaults:
- *   `direction: 'up'`, `duration: 200`, `stagger: 30`.
- * - `blur`: changed segments blur out and in, in place.
- * - `fade`: changed segments cross-fade.
+ *   `direction: 'up'`, `duration: 200`, `stagger: 30`, `scope: 'all'`.
+ * - `blur`: changed characters blur out and in, in place.
+ * - `fade`: changed characters cross-fade.
+ *
+ * Every type can animate the whole text one character after another:
+ * `{ type: 'blur', scope: 'all', stagger: 30 }`.
  *
  * The whole text cross-fades instead when the old or the new text is truncated
  * (`numberOfLines`), scaled by `adjustsFontSizeToFit`, or, for `numeric` / `roll`, laid out on
@@ -65,14 +69,16 @@ export type ContentTransition =
        * Defaults to 0 (all together), or 30 for `roll`.
        */
       stagger?: number;
-      /** `roll` only. Defaults to `all`. */
+      /** Defaults to `changed`, or `all` for `roll`. No effect with `unit: 'whole'`. */
       scope?: ContentTransitionScope;
       /**
-       * `roll` only. Milliseconds between two rolls. Changes that arrive sooner are held
-       * back; when the time is up the text rolls once to the latest value, so the last
-       * change is always shown. By default a roll waits until the previous one has landed
-       * (its stagger spread plus ~0.65 × duration). `0` rolls on every change. Changes that
-       * don't animate (`transitionKey` unchanged) are never held: they land the running roll.
+       * Milliseconds between two transitions. Changes that arrive sooner are held back; when
+       * the time is up the text animates once to the latest value, so the last change is always
+       * shown. `0` animates every change right away. By default `roll`, and every type with
+       * `scope` `all` or `numbers`, waits until the previous transition has landed (its stagger
+       * spread plus ~0.65 × duration), so the text stays readable while it changes quickly; the
+       * others don't wait. Changes that don't animate (`transitionKey` unchanged) are never
+       * held: they land the running transition.
        * On iOS an explicit interval also holds changes that arrive during `delay`.
        */
       minInterval?: number;

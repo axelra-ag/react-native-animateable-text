@@ -57,13 +57,14 @@ int main(int argc, const char *argv[])
                                                   unit:[JBTextTransitionPlan unitFromString:unit]];
       } else {
         NSString *unit = modeAndUnit.count > 1 ? modeAndUnit[1] : @"auto";
+        // The JS defaults.
+        NSString *scope = modeAndUnit.count > 2 ? modeAndUnit[2] : [modeAndUnit[0] isEqualToString:@"roll"] ? @"all" : @"changed";
         plan = [JBTextTransitionPlan planFromText:oldText
                                            toText:newText
                                              mode:[JBTextTransitionPlan modeFromString:modeAndUnit[0]]
                                         direction:columns[1]
                                              unit:[JBTextTransitionPlan unitFromString:unit]
-                                            scope:[JBTextTransitionPlan
-                                                      scopeFromString:modeAndUnit.count > 2 ? modeAndUnit[2] : @"all"]];
+                                            scope:[JBTextTransitionPlan scopeFromString:scope]];
       }
       NSString *direction = plan.direction > 0 ? @"up" : @"down";
       NSString *ops = describeOps(plan, oldText, newText);

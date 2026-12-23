@@ -32,12 +32,6 @@ internal data class SegmentMotion(
      * its replacement instead of leaving, so values that change every frame still get to show.
      */
     val takeoverOpacity: Float,
-    /**
-     * How long a segment needs to (nearly) settle, of the duration; 0: no minimum interval.
-     * With one, a change that arrives before the previous transition has landed (stagger
-     * spread + this) is held back and the latest one is shown when it has.
-     */
-    val minIntervalFactor: Float,
 ) {
   val hasBlur: Boolean
     get() = blurScale > 0f
@@ -45,11 +39,11 @@ internal data class SegmentMotion(
   companion object {
     fun forMode(mode: TextTransitionMode): SegmentMotion =
         when (mode) {
-          TextTransitionMode.NUMERIC -> SegmentMotion(0.5f, 0.7f, 1f, 0f, 0f)
-          // 0.25 × line height ≈ 0.3 em. 0.65 × duration: a segment is ~90% settled.
-          TextTransitionMode.ROLL -> SegmentMotion(0.25f, 1f, 0.2f, 0.9f, 0.65f)
-          TextTransitionMode.BLUR -> SegmentMotion(0f, 1f, 1f, 0f, 0f)
-          else -> SegmentMotion(0f, 1f, 0f, 0f, 0f)
+          TextTransitionMode.NUMERIC -> SegmentMotion(0.5f, 0.7f, 1f, 0f)
+          // 0.25 × line height ≈ 0.3 em.
+          TextTransitionMode.ROLL -> SegmentMotion(0.25f, 1f, 0.2f, 0.9f)
+          TextTransitionMode.BLUR -> SegmentMotion(0f, 1f, 1f, 0f)
+          else -> SegmentMotion(0f, 1f, 0f, 0f)
         }
   }
 }
@@ -57,6 +51,8 @@ internal data class SegmentMotion(
 internal object TextTransitionTiming {
   private const val DEFAULT_DURATION = 0.5
   private const val SETTLE_OMEGA_TIME = 9.23 // (1 + x) e^-x < 0.001
+  /** Of the duration: a segment is ~90% settled, it reads as landed. */
+  private const val LANDED_FACTOR = 0.65
 
   private fun omega(duration: Double) = 2 * PI / (if (duration > 0) duration else DEFAULT_DURATION)
 
@@ -67,9 +63,8 @@ internal object TextTransitionTiming {
   /** The delays of a staggered change never add up to more than this, however long the text. */
   private const val MAX_STAGGER_SPREAD = 0.3
 
-  /** How long a segment of [mode] needs to (nearly) settle; 0: the mode has no minimum interval. */
-  fun settleTime(mode: TextTransitionMode, duration: Double): Double =
-      SegmentMotion.forMode(mode).minIntervalFactor * (if (duration > 0) duration else DEFAULT_DURATION)
+  /** How long a segment needs to land. */
+  fun landingTime(duration: Double): Double = LANDED_FACTOR * (if (duration > 0) duration else DEFAULT_DURATION)
 
   fun hurryDuration(duration: Double): Double = min(HURRY_DURATION, if (duration > 0) duration else DEFAULT_DURATION)
 

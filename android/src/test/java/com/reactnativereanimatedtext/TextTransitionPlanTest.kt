@@ -54,7 +54,9 @@ class TextTransitionPlanTest {
                 TextTransitionMode.fromString(modeAndUnit[0]),
                 columns[1],
                 TextTransitionUnit.fromString(modeAndUnit.getOrNull(1)),
-                TextTransitionScope.fromString(modeAndUnit.getOrNull(2)))
+                // The JS defaults.
+                TextTransitionScope.fromString(
+                    modeAndUnit.getOrNull(2) ?: if (modeAndUnit[0] == "roll") "all" else "changed"))
           }
       val direction = if (plan.direction > 0) "up" else "down"
       val ops = describeOps(plan, oldText, newText)

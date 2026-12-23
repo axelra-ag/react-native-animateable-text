@@ -17,7 +17,7 @@ export const UNITS: readonly ContentTransitionUnit[] = ['auto', 'word', 'whole']
 export const DEFAULT_MIN_INTERVAL = -1;
 export const MIN_INTERVALS: readonly number[] = [DEFAULT_MIN_INTERVAL, 0, 150, 300, 500, 800];
 export const DELAYS: readonly number[] = [0, 100, 200, 400];
-export const SCOPES: readonly ContentTransitionScope[] = ['all', 'numbers', 'changed'];
+export const SCOPES: readonly Settings['scope'][] = ['default', 'all', 'numbers', 'changed'];
 export const FONTS = ['system', 'ibm-plex'] as const;
 
 export type FontChoice = (typeof FONTS)[number];
@@ -42,9 +42,9 @@ export type Settings = {
   /** DEFAULT_STAGGER: the type's default. */
   stagger: number;
   unit: ContentTransitionUnit;
-  /** roll only. */
-  scope: ContentTransitionScope;
-  /** roll only. DEFAULT_MIN_INTERVAL: automatic. */
+  /** default: the type's default. */
+  scope: ContentTransitionScope | 'default';
+  /** DEFAULT_MIN_INTERVAL: the default. */
   minInterval: number;
   /** ms between a change and its transition. */
   delay: number;
@@ -57,7 +57,7 @@ export const DEFAULT_SETTINGS: Settings = {
   duration: 0,
   stagger: DEFAULT_STAGGER,
   unit: 'auto',
-  scope: 'all',
+  scope: 'default',
   minInterval: DEFAULT_MIN_INTERVAL,
   delay: 0,
   font: 'system',
@@ -77,7 +77,7 @@ export function useContentTransition(): ContentTransition {
       duration: duration > 0 ? duration : undefined,
       unit,
       stagger: stagger >= 0 ? stagger : undefined,
-      scope,
+      scope: scope === 'default' ? undefined : scope,
       minInterval: minInterval >= 0 ? minInterval : undefined,
       delay: delay > 0 ? delay : undefined,
     }),

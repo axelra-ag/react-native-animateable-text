@@ -14,10 +14,7 @@ enum class TextTransitionMode {
   NUMERIC,
   BLUR,
   FADE,
-  /**
-   * Numeric's segmentation and slots with its own look (short rise, no shrink, staggered).
-   * Which segments are replaced on a change is its scope (default: all of them).
-   */
+  /** Numeric's segmentation and slots with its own look (short rise, no shrink, staggered). */
   ROLL;
 
   /** Roll shares numeric's segmentation, slots and fallbacks. */
@@ -55,13 +52,16 @@ enum class TextTransitionUnit {
   }
 }
 
-/** Roll only: which segments are replaced on a change. */
+/**
+ * Which segments are replaced on a change. JS sends `all` for roll and `changed` for the other
+ * types unless told otherwise.
+ */
 enum class TextTransitionScope {
   /** Every segment, unchanged ones too. */
   ALL,
   /** The number: everything but a shared non-digit prefix and suffix (labels like "SAR "). */
   NUMBERS,
-  /** Only segments that changed (what numeric does). */
+  /** Only segments that changed. */
   CHANGED;
 
   companion object {
@@ -217,7 +217,7 @@ class TextTransitionPlan(
   val maxStaggerIndex: Int = assignStaggerIndices(ops)
 
   companion object {
-    private const val MAX_LCS_SEGMENTS = 400
+    private const val MAX_SEGMENTS = 400
 
     fun plan(
         oldText: String,
@@ -233,17 +233,12 @@ class TextTransitionPlan(
       if (unit == TextTransitionUnit.WHOLE) {
         return TextTransitionPlan(wholeText(oldText, newText).ops, resolvedDirection)
       }
-      // Blur and fade: numbers keep their digits by place too, other texts the longest common part.
-      if (mode.isNumeric || (isNumber(oldText) && isNumber(newText))) {
-        return TextTransitionPlan(
-            numericOps(
-                oldSegments,
-                newSegments,
-                if (mode == TextTransitionMode.ROLL) scope else TextTransitionScope.CHANGED),
-            resolvedDirection)
-      }
-      if (oldSegments.size > MAX_LCS_SEGMENTS || newSegments.size > MAX_LCS_SEGMENTS) {
+      if (!mode.isNumeric && (oldSegments.size > MAX_SEGMENTS || newSegments.size > MAX_SEGMENTS)) {
         return wholeText(oldText, newText)
+      }
+      // Blur and fade: numbers keep their digits by place too, other texts the longest common part.
+      if (mode.isNumeric || scope != TextTransitionScope.CHANGED || (isNumber(oldText) && isNumber(newText))) {
+        return TextTransitionPlan(numericOps(oldSegments, newSegments, scope), resolvedDirection)
       }
       return TextTransitionPlan(lcsOps(oldSegments, newSegments), resolvedDirection)
     }
