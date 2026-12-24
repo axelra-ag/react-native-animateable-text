@@ -1,0 +1,130 @@
+{
+  "name": "react-native-animateable-text",
+  "version": "0.19.4",
+  "description": "A fork of React Native's `<Text/> component that supports Reanimated Shared Values as text!",
+  "main": "lib/commonjs/index",
+  "module": "lib/module/index",
+  "types": "lib/typescript/src/index.d.ts",
+  "react-native": "src/index",
+  "source": "src/index",
+  "files": [
+    "src",
+    "lib",
+    "android",
+    "ios",
+    "cpp",
+    "react-native-animateable-text.podspec",
+    "!android/build",
+    "!android/.gradle",
+    "!android/local.properties",
+    "!**/.DS_Store",
+    "!lib/typescript/example",
+    "!**/__tests__",
+    "!**/__fixtures__",
+    "!**/__mocks__",
+    "react-native.config.js"
+  ],
+  "keywords": [
+    "react-native",
+    "ios",
+    "android",
+    "reanimated",
+    "shared values",
+    "animated",
+    "text"
+  ],
+  "repository": "https://github.com/axelra-ag/react-native-animateable-text",
+  "author": "Jonny Burger <hi@jonny.io> (https://github.com/JonnyBurger)",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/axelra-ag/react-native-animateable-text/issues"
+  },
+  "homepage": "https://github.com/axelra-ag/react-native-animateable-text#readme",
+  "peerDependencies": {
+    "react": "*",
+    "react-native": ">=0.85.3",
+    "react-native-reanimated": ">=3"
+  },
+  "jest": {
+    "preset": "react-native",
+    "modulePathIgnorePatterns": [
+      "<rootDir>/example/node_modules",
+      "<rootDir>/lib/"
+    ]
+  },
+  "commitlint": {
+    "extends": [
+      "@commitlint/config-conventional"
+    ]
+  },
+  "release-it": {
+    "git": {
+      "commitMessage": "chore: release ${version}",
+      "tagName": "v${version}"
+    },
+    "npm": {
+      "publish": true
+    },
+    "github": {
+      "release": false
+    },
+    "plugins": {
+      "@release-it/conventional-changelog": {
+        "preset": "angular"
+      }
+    }
+  },
+  "eslintConfig": {
+    "extends": [
+      "@react-native-community",
+      "prettier"
+    ],
+    "rules": {
+      "prettier/prettier": [
+        "error",
+        {
+          "quoteProps": "consistent",
+          "singleQuote": true,
+          "tabWidth": 2,
+          "trailingComma": "es5",
+          "useTabs": false
+        }
+      ]
+    }
+  },
+  "eslintIgnore": [
+    "node_modules/",
+    "lib/"
+  ],
+  "prettier": {
+    "quoteProps": "consistent",
+    "singleQuote": true,
+    "tabWidth": 2,
+    "trailingComma": "es5",
+    "useTabs": false
+  },
+  "react-native-builder-bob": {
+    "source": "src",
+    "output": "lib",
+    "targets": [
+      "commonjs",
+      "module",
+      [
+        "typescript",
+        {
+          "project": "tsconfig.build.json"
+        }
+      ]
+    ]
+  },
+  "codegenConfig": {
+    "name": "JBAnimatedTextCodegen",
+    "jsSrcsDir": "./src/specs",
+    "type": "components",
+    "ios": {
+      "componentProvider": {
+        "JBAnimatedText": "JBAnimatedTextComponentView"
+      }
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"version":3,"file":"AnimateableText.d.ts","sourceRoot":"","sources":["../../../src/AnimateableText.tsx"],"names":[],"mappings":"AACA,OAAO,KAAK,EAAE,yBAAyB,EAAE,aAAa,EAAE,MAAM,OAAO,CAAC;AAQtE,OAAO,KAAK,EAAE,oBAAoB,EAAyC,MAAM,aAAa,CAAC;AAC/F,OAAO,KAAK,EAAE,IAAI,IAAI,KAAK,EAAE,MAAM,cAAc,CAAC;AAkLlD,eAAO,MAAM,eAAe,EACE,yBAAyB,CACnD,oBAAoB,GAAG,aAAa,CAAC,KAAK,CAAC,CAC5C,CAAC"}
