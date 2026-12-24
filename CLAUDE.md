@@ -33,7 +33,7 @@ touching transition code and update it when a decision changes.
 - `reveal` runs once per mounted view, the first time it shows non-empty text (mount with text,
   or the first `'' → text`); that change uses `reveal`, not `contentTransition`, whatever the
   key. With `reveal` `none` (default) `'' → text` is an ordinary change. iOS keeps it pending
-  until `didMoveToWindow` (mount happens off-window); Android starts it on the first draw. Plan:
+  until `didMoveToWindow` (mount happens off-window); Android starts it in the first frame in a window. Plan:
   `revealPlanForText:` / `TextTransitionPlan.reveal` (fixture mode `reveal:<type>[:unit]`).
   Recycling resets it. Allowed changes during a reveal retarget it; changes that may not animate
   (key unchanged, or `contentTransition` `none`) land it (keep the reveal's look and end).
@@ -46,7 +46,7 @@ touching transition code and update it when a decision changes.
   (`instant` / `start` / `hold` / `join` / `land`) is a pure function in the plan files
   (`changeAnimatesWithMode:` + `decisionForChangeThatAnimates:` / `TextChangeDecision`), checked
   by `fixtures/text-change-decisions.tsv`; the views act on it (`textMayHaveChanged` /
-  `prepareForTextChange` + `onDraw`). From rest: instant. In the running transition's delay:
+  `textWillChange` + `applyChange`). From rest: instant. In the running transition's delay:
   join (as before). While one runs: `land` (animators `lands:` / `TransitionOptions.lands`): re-aim
   it with its own settings and direction, scope `changed`, no stagger/delay/hold/hurry; each
   changed glyph takes over the replaced segment's timeline (at rest if that one had landed); then
@@ -70,7 +70,7 @@ touching transition code and update it when a decision changes.
   0.65 × duration (`landingTimeFor` / `landingTime`). JS sends -1 by default for `roll` and for
   scope `all` / `numbers`, 0 otherwise. iOS: `isTooSoonForNextTransition` /
   `holdChangeWithViewOffset:` / `showHeldChange` in the component view (timer); Android:
-  `heldChange` in `onDraw` (`applyChanges`).
+  `heldOptions` / `heldUntilMs` (`TransitionFrames.showHeldChanges`).
 - **Whole-text fallback** only when RN's layout says so: the old or the new text is truncated
   (`numberOfLines`: ellipsis, clipped lines, a line cut at the edge), or scaled by
   `adjustsFontSizeToFit` (scale ≠ 1), or (numeric/roll, unit not `whole`, changes only) either
@@ -78,7 +78,7 @@ touching transition code and update it when a decision changes.
   `needsWholeTextForMode:` / `TextTransitionFallback.wholeText`, checked by
   `fixtures/text-fallbacks.tsv`. Inputs: iOS `JBTextSnapshot.layoutSummary` (truncation and
   font scale from RN's text storage vs the unscaled attributed string); Android `layoutSummary()` (old `Layout`
-  captured before RN's update, new one in `onDraw`; scale = `AbsoluteSizeSpan` size / the size
+  captured before RN's update, new one right before the frame draws; scale = `AbsoluteSizeSpan` size / the size
   recorded in `setSpanned`). Android lets RN fit the font size first (`fitFontSizeLikeRN`: RN
   does it in its own `onDraw`, after ours). Example: `only=axis&autorun=1`.
 - `stagger` (any type; default 0) delays each changed position by `index × stagger` after the
@@ -100,11 +100,11 @@ touching transition code and update it when a decision changes.
 |---|---|---|
 | Plan: segmentation, diff, direction, change decision, whole-text fallback (pure, unit-tested) | `ios/JBTextTransitionPlan.{h,mm}` | `TextTransitionPlan.kt` |
 | Timing + per-segment looks (keep in sync) | `ios/JBTextTransitionTiming.h` | `TextTransitionTiming.kt` |
-| Rendering (stateful: per-segment timelines, retargets mid-transition) | `JBTextTransitionAnimator` (CALayers, vImage blur levels, cache; segment: `JBTextSegment`) | `TextTransitionAnimator` (RenderNodes; blur quantised to 4 levels, one `RenderEffect` group node per level; segment: `TextSegment`) |
+| Rendering (stateful: per-segment timelines, retargets mid-transition) | `JBTextTransitionAnimator` (CALayers, vImage blur levels, cache; segment: `JBTextSegment`) | `TextTransitionAnimator` (RenderNodes; 4 blur levels, drawn blurred by `BlurredGlyphs`; segment: `TextSegment`) |
 | Old/new text as RN lays it out | `JBTextSnapshot` (RN's text storage: rects, images, layout summary) | `OldText` (captured `Layout` drawing + rects) and the view's `Layout` |
-| Anchor (where layout puts the text on screen, ignoring scrolling and transforms) + shared change clock | `JBTextAnchor` | `TextAnchor` (no clock) |
-| Neighbours that glide when the text resizes (`neighbours: 'glide'`) | `JBNeighbourGlide` | — |
-| Hook | `JBAnimatedTextComponentView` `finalizeUpdates:` → `textMayHaveChanged` (acts on the decision), `didMoveToWindow` (reveal) | `JBAnimatedTextViewManager.updateExtraData` → `prepareForTextChange()` / `onTextApplied()`; decision, hold and reveal in `onDraw` |
+| Anchor (where layout puts the text on screen, ignoring scrolling and transforms) + shared change clock | `JBTextAnchor` | `TextAnchor`; clock: `TransitionFrames` |
+| Neighbours that glide when the text resizes (`neighbours: 'glide'`) | `JBNeighbourGlide` (additive Core Animation springs) | `NeighbourGlide` (`View.setAnimationMatrix` + the bounds of the background) |
+| Hook | `JBAnimatedTextComponentView` `finalizeUpdates:` → `textMayHaveChanged` (acts on the decision), `didMoveToWindow` (reveal) | `JBAnimatedTextView.setSpanned` (text) / `onAfterUpdateTransaction` (`changeKey`) → `textWillChange` captures the old text; `TransitionFrames` (one `OnPreDrawListener` per window) → `applyChange`: decision, hold, reveal |
 | `transitionKey` encoding | `cpp/.../TransitionKey.h` | `TransitionKey.kt` |
 
 Rules:
@@ -148,38 +148,42 @@ Rules:
   scroll with the content); the view, its parent or any ancestor moving does (Malaa's
   right-anchored pill shrinks: the integer's frame in the pill is unchanged but it moves on
   screen). Captured before RN applies a change (iOS `mountingTransactionWillMount:`
-  (`RCTMountingTransactionObserving`); Android `prepareForTextChange`, since a Fabric batch
+  (`RCTMountingTransactionObserving`); Android `textWillChange`, since a Fabric batch
   applies every state update before any layout), compared when the change is applied: every
   segment on screen is shifted by the difference (kept segments slide from there, arrivals
   land at their final x in the view). While a transition runs, leaving segments (incl. waiting
   ones) follow it every frame (`shiftLeavingBy:` / `shiftLeaving`; iOS: `JBTextAnchor`, on
   `mountingTransactionDidMount:` + a run loop observer just before Core Animation's commit;
-  Android: `TextAnchor.follow` in `onDraw`); kept and arriving
+  Android: `TextAnchor.follow`, before every frame); kept and arriving
   segments move with the view. Example: `only=pill&autorun=1`.
-- **One clock per frame (iOS).** Use `[JBTextAnchor changeTime]` for a change's time, not
-  `CACurrentMediaTime()`: texts that change together stay in step. A transition from rest is
-  moved to the commit that shows it (`startAt:`), so set-up time never eats its start, unless a
+- **One clock per frame.** iOS: use `[JBTextAnchor changeTime]` for a change's time, not
+  `CACurrentMediaTime()`; Android: the `now` `TransitionFrames` passes, not the current time: texts that change together stay in step. A transition from rest is
+  moved to the commit that shows it (`startAt:`; Android: `postponeBy` when the frame after it
+  comes late), so set-up time never eats its start, unless a
   running one was re-aimed in the same pass (`keepChangeTime`): then all count from the change.
   Held changes due within a frame of each other are released together and count from when they were
-  due (`showHeldChangesDueAt:`). Check: `bench?kind=pair` (`0` and `.00` never move apart).
+  due (`showHeldChangesDueAt:` / `showHeldChanges`). Check: `bench?kind=pair` (`0` and `.00` never move apart).
 - **Numbers keep digits by place.** `blur` and `fade` use numeric's slots (scope `changed`) when both
   texts are numbers (digits, no letters); texts with letters use the longest common subsequence.
 - **A glide never clips a `<Text>`.** RN's `<Text>` clips to its box, so without a background or
   border only its position glides; one whose own text or line count changed never glides its size
   (`isNewText`). Example: `bench?kind=label`.
-- **Off screen (iOS):** a change while the view is more than 100 pt outside its window, before and
+- **Off screen:** a change while the view is more than 100 pt outside its window, before and
   after the change, swaps at once and cancels what runs or is held; neighbours there don't glide
-  either (`[JBTextAnchor isRect:onScreenInView:]`). Example: `bench?kind=list&gap=50`.
-- **Same string, new style or size mid-transition (iOS):** `redrawIfRestyled` → `redrawFrom:`
-  redraws the segments on their own timelines. Android doesn't yet.
+  either (`[JBTextAnchor isRect:onScreenInView:]` / `TextAnchor.isOnScreen`). Example: `bench?kind=list&gap=50`.
+- **Same string, new style or size mid-transition:** `redrawIfRestyled` → `redrawFrom:` /
+  `redraw` redraws the segments on their own timelines.
 - **A held change that covers a sibling** in the new layout runs at once
   (`heldTextCoversNeighbour`, both platforms), unless `minInterval` is explicit or its
   neighbours glide (they wait too).
 - **iOS images are shared by a whole text** (`JBTextAtlas`): a segment's layer shows its part with
   `contentsRect`; never assume `layer.contents` is one glyph. `roll`'s light blur
   has the same kernel at every level, so its levels share one image: keep that (measure with `roll` too).
-- **iOS-only options:** `neighbours`, `changeKey`, and an explicit `minInterval` holding changes
-  during the delay. Android ignores the props.
+- **Direction marks** (LRM, RLM, …) belong to the character after them: never a segment, a change or
+  a position of their own.
+- **Android: a View resets its background's bounds** the first time it draws after either changed.
+  A gliding box lets that happen in a throwaway recording first (`settleBackgroundBounds`);
+  otherwise the first frame shows the final box.
 - **Changes every frame must stay bounded.** Leaving segments hurry out once and are capped
   (2 × the longer of the new text's segments and the segments this change removes, so a text
   that gets shorter never loses glyphs at once; most faded first, oldest among ties);
@@ -190,8 +194,10 @@ Rules:
   `roll`, scope `all`) and check memory stays flat (iOS:
   `ps -o rss= -p <pid>`; Android: `dumpsys meminfo` + `dumpsys gfxinfo`) and close to `none`.
   The emulator is noisy: compare medians of 3 alternating runs, never single runs.
-- **Android: never put a `RenderEffect` on individual segment nodes.** Each effect is an
-  offscreen pass; blur goes through the per-level group nodes.
+- **Android: never blur with a `RenderEffect` or a layer.** Each is an offscreen pass. Blur is a mask
+  filter on the glyphs' paint, which the font cache keeps.
+- **Android empties a `RenderNode` that isn't drawn in a frame.** Draw it along at alpha 0, or check
+  `hasDisplayList()` and record it again.
 - **Android must capture the old text before RN updates it.** `TextView` reuses its
   `BoringLayout` for single-line text, so a kept reference to the old `Layout` shows the new text.
   An empty old text has nothing to capture (the view has width 0): `'' → text` still animates

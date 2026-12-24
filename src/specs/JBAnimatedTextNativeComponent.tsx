@@ -20,11 +20,10 @@ interface NativeProps extends ViewProps {
   contentTransitionScope?: WithDefault<string, 'all'>;
   contentTransitionMinInterval?: WithDefault<Float, -1>;
   contentTransitionDelay?: WithDefault<Float, 0>;
-  // iOS only.
   contentTransitionNeighbours?: WithDefault<string, 'jump'>;
   // Also a number, boolean or array of those at runtime; normalised natively.
   transitionKey?: string;
-  // iOS only. Same values as transitionKey.
+  // Same values as transitionKey.
   changeKey?: string;
   revealType?: WithDefault<string, 'none'>;
   revealDuration?: WithDefault<Float, 0>;

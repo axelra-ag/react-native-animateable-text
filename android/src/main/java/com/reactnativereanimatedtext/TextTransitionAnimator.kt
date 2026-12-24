@@ -10,9 +10,7 @@ package com.reactnativereanimatedtext
 
 import android.graphics.Canvas
 import android.graphics.RectF
-import android.graphics.RenderEffect
 import android.graphics.RenderNode
-import android.graphics.Shader
 import android.os.Build
 import android.text.Layout
 import android.view.animation.AnimationUtils
@@ -23,16 +21,11 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
-import kotlin.math.roundToInt
 
 // Leaving segments a text keeps at most; the oldest go first. Bounds work and memory when
 // changes arrive every frame (scrubbing). Mirrors ios/JBTextTransitionAnimator.mm.
 private const val MAX_LEAVING_PER_SEGMENT = 2
 private const val MIN_MAX_LEAVING = 8
-// Blur is quantised to a few levels (like iOS's pre-rendered levels). Segments are grouped by
-// level and each group is blurred once per frame: every RenderEffect is an offscreen pass, so
-// per-segment blur meant ~100 passes per frame while scrubbing several texts.
-private const val BLUR_LEVELS = 4
 private const val CLEARING_STEP_MS = 8L
 
 /** One set of transition settings: contentTransition's or reveal's. */
@@ -46,18 +39,14 @@ internal data class TransitionOptions(
     /** < 0: automatic (the transition has landed), 0: off, > 0: that long. */
     val minIntervalSeconds: Double = -1.0,
     val delaySeconds: Double = 0.0,
-    /**
-     * The change may not animate (transitionKey unchanged, or contentTransition 'none'): it
-     * re-aims the running transition and keeps its end (TextChangeDecision.LAND / JOIN), never
-     * starts one. These are the running transition's settings.
-     */
-    val lands: Boolean = false,
+    /** neighbours: 'glide' ([NeighbourGlide]). */
+    val glidesNeighbours: Boolean = false,
 )
 
 /**
- * The text on screen right before RN applies a change. TextView reuses its Layout object for
+ * The text a change starts from. From rest: captured right before RN applies the change. TextView reuses its Layout object for
  * single-line text (BoringLayout.replaceOrMake), so the old Layout can't be kept; its pixels and
- * segment rects are captured instead.
+ * segment rects are captured instead. During a transition: the text its segments show.
  */
 internal class OldText(
     val text: String,
@@ -67,13 +56,12 @@ internal class OldText(
      * The whole old text, drawn in view coordinates at the old position. Null while a transition
      * runs: its segments already are the old text.
      */
-    val node: RenderNode?,
+    val node: RenderNode? = null,
     /** Rect of every segment, in view coordinates at the old position. */
-    val segmentRects: Map<IntRange, RectF>,
-    /** Where the view was on screen. */
-    val position: TextAnchor.Position,
-    /** Settings the change animates with. */
-    val options: TransitionOptions,
+    val segmentRects: Map<IntRange, RectF> = emptyMap(),
+    /** The same segments for a transition that blurs them. */
+    val blurredSegments: Map<IntRange, BlurredGlyphs> = emptyMap(),
+    val changeKey: String? = null,
 )
 
 /** Whether two glyph rects sit on top of each other on screen (same line, clearly overlapping). */
@@ -107,30 +95,6 @@ private fun keptOpsInWave(
   return inWave
 }
 
-private fun blurLevel(amount: Float): Int = (amount * (BLUR_LEVELS - 1)).roundToInt().coerceIn(0, BLUR_LEVELS - 1)
-
-private val blurEffects = HashMap<Int, RenderEffect>()
-
-@RequiresApi(Build.VERSION_CODES.S)
-private fun blurEffect(level: Int, maxRadius: Float): RenderEffect? {
-  if (level <= 0 || maxRadius <= 0f) return null
-  val radiusPx = (maxRadius * level / (BLUR_LEVELS - 1)).roundToInt().coerceAtLeast(1)
-  return blurEffects.getOrPut(radiusPx) {
-    RenderEffect.createBlurEffect(radiusPx.toFloat(), radiusPx.toFloat(), Shader.TileMode.DECAL)
-  }
-}
-
-/** Adds where [node] draws (its bounds after translation and scale), in view coordinates. */
-private fun unionDrawnBounds(node: RenderNode, into: RectF) {
-  val scaleX = node.scaleX
-  val scaleY = node.scaleY
-  val left = node.left + node.translationX + node.pivotX * (1 - scaleX)
-  val top = node.top + node.translationY + node.pivotY * (1 - scaleY)
-  val right = left + node.width * scaleX
-  val bottom = top + node.height * scaleY
-  into.union(min(left, right), min(top, bottom), max(left, right), max(top, bottom))
-}
-
 @RequiresApi(Build.VERSION_CODES.Q)
 internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
   /** Segments of the latest text, settling into place. */
@@ -138,9 +102,6 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
   /** Segments of earlier text, on their way out. */
   private val leaving = mutableListOf<TextSegment>()
   private val density = view.resources.displayMetrics.density
-
-  val hasSegments: Boolean
-    get() = current.isNotEmpty()
 
   /** Where the text it shows (or is about to) rests, in the view's coordinates. */
   fun textBounds(): RectF? =
@@ -150,32 +111,55 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
    * When the latest transition starts (its change + its delay). Changes that arrive before then
    * join it: they keep this start instead of delaying it again.
    */
-  private var transitionStartMs = 0L
+  var transitionStartMs = 0L
+    private set
+  /** How long after its start the last position of the latest transition starts. */
+  var lastStaggerSpreadMs = 0L
+    private set
+  /**
+   * The shortest time, from its start, that a transition stays on screen, even when its segments
+   * are at rest sooner: until then a held change must not show.
+   */
+  var minimumDurationMs = 0L
 
   /** The latest transition is still in its delay (nothing of it has moved yet). */
-  fun isWaitingToStart(now: Long) = now < transitionStartMs && isActive(now)
+  fun isWaitingToStart(now: Long) = now < transitionStartMs
 
-  /** Changes that arrive before this are held back (the view's `heldChange`). */
-  var nextRetargetMs = 0L
-    private set
-
-  /**
-   * When everything on screen has settled or left. Changes that may not animate
-   * ([TransitionOptions.lands]) never move it later.
-   */
+  /** When everything on screen has settled or left. Changes that land never move it later. */
   private var endMs = 0L
+
+  /** Of the latest transition's mode ([SegmentMotion]). */
+  private var blurScale = 0f
 
   /** Direction of the transition that started the running one; changes that land keep it. */
   private var runningDirection = 1
 
-  /** One node per blur level (index 1…), re-recorded every frame with that level's segments. */
-  private val levelNodes = arrayOfNulls<RenderNode>(BLUR_LEVELS)
-  private val levelSegments = Array(BLUR_LEVELS) { mutableListOf<TextSegment>() }
-  /** Reused by [draw]: the bounds of one blur level's segments (no allocation per frame). */
-  private val levelBounds = RectF()
+  /** The window wasn't drawn for a while (app in the background): only RN's text can be shown. */
+  val isLost: Boolean
+    get() = current.any { !it.node.hasDisplayList() }
 
-  /** Whether anything is still moving (finished segments are pruned on the next draw). */
-  fun isActive(now: Long): Boolean = leaving.any { now < it.endMs } || current.any { now < it.endMs }
+  /** Until then the segments are on screen; afterwards RN's own text drawing takes over. */
+  fun isActive(now: Long): Boolean = now < max(endMs, transitionStartMs + minimumDurationMs)
+
+  /** The transition reached the screen [lateMs] later than planned. */
+  fun postponeBy(lateMs: Long) {
+    for (segment in current) segment.postponeBy(lateMs)
+    for (segment in leaving) segment.postponeBy(lateMs)
+    transitionStartMs += lateMs
+    endMs += lateMs
+  }
+
+  /** The text on screen got a new style or size: redraws the segments on their own timelines. */
+  fun redraw(layout: Layout) {
+    var zoom = 1f
+    val segmentAt = recorder(layout, blurScale)
+    for (segment in current) {
+      val drawn = segmentAt(segment.range)
+      if (segment.restRect.height() > 0) zoom = drawn.restRect.height() / segment.restRect.height()
+      segment.show(drawn)
+    }
+    if (abs(zoom - 1) > 0.001f) for (segment in leaving) segment.zoomBy(zoom)
+  }
 
   /** Moves everything on screen (the view moved under it) without retargeting. */
   fun shiftAll(dx: Float, dy: Float) {
@@ -199,17 +183,24 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
       old: OldText,
       newLayout: Layout,
       options: TransitionOptions,
+      /**
+       * The change may not animate (transitionKey unchanged, or contentTransition 'none'): it
+       * re-aims the running transition and keeps its end (TextChangeDecision.LAND / JOIN).
+       */
+      lands: Boolean,
+      /** When the change counts from. */
+      now: Long,
       /** How far the view's old origin is from its new one ([TextAnchor.moveForChange]). */
       viewOffsetX: Float,
       viewOffsetY: Float,
   ) {
-    val now = AnimationUtils.currentAnimationTimeMillis()
     val motion = SegmentMotion.forMode(mode)
+    blurScale = motion.blurScale
     val isWaiting = isWaitingToStart(now)
     // A change that may not animate re-aims the running transition and keeps its end (and its
     // direction). Past the delay it also starts no new wave: no stagger, no hurry, and each
     // changed position's glyph takes over the timeline of the one it replaces.
-    val reaims = options.lands && hasSegments
+    val reaims = lands
     val landsNow = reaims && !isWaiting
     val deadlineMs = endMs
     if (!reaims) runningDirection = plan.direction
@@ -252,10 +243,7 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
     }
 
     // Positions that get a new segment, and what they replace (see REMOVED/INSERTED below).
-    var insertedIndices = 0L
-    for (op in plan.ops) {
-      if (op.change == SegmentChange.INSERTED && op.staggerIndex < 64) insertedIndices = insertedIndices or (1L shl op.staggerIndex)
-    }
+    val insertedIndices = plan.ops.filter { it.change == SegmentChange.INSERTED }.mapTo(HashSet()) { it.staggerIndex }
     val takenOver = HashMap<Int, TextSegment>()
     val leftByIndex = HashMap<Int, TextSegment>()
 
@@ -269,24 +257,12 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
                   ?: RectF(0f, 0f, view.width.toFloat(), view.height.toFloat()))
       rect.offset(viewOffsetX, viewOffsetY)
       val wholeText = range.first == 0 && range.last + 1 == old.text.length
-      val text = if (range.last < old.text.length) old.text.substring(range) else ""
-      return record(rect, range, motion, wholeText, text) { recording ->
-        val oldNode = old.node ?: return@record
-        recording.translate(viewOffsetX, viewOffsetY)
-        recording.drawRenderNode(oldNode)
-      }
+      val blurred = if (motion.hasBlur) old.blurredSegments[range] else null
+      return record(
+          rect, range, motion.blurScale, wholeText, TextAppearance.NONE, old.node, blurred, viewOffsetX, viewOffsetY)
     }
 
-    fun newSegment(range: IntRange): TextSegment {
-      val rect = textRect(newLayout, newOriginX, newOriginY, range)
-      val wholeText = range.first == 0 && range.last + 1 == newLayout.text.length
-      val text = newLayout.text.substring(range.first, range.last + 1)
-      return record(rect, range, motion, wholeText, text) { recording ->
-        view.applyTextPaintState()
-        recording.translate(newOriginX, newOriginY)
-        newLayout.draw(recording)
-      }
-    }
+    val newSegment = recorder(newLayout, motion.blurScale)
 
     // Segments told to leave by this change; the leaving cap never drops below twice that.
     var leftByThisChange = 0
@@ -348,15 +324,14 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
           val joins = isWaiting && existing != null && existing.from.opacity > INVISIBLE_OPACITY
           val startMs = if (existing != null && waits && !joins) existing.startMs else turnMs
 
-          val newText = newLayout.text.substring(op.newRange.first, op.newRange.last + 1)
           val segment =
-              if (existing != null && existing.text == newText && existing.color == view.currentTextColor) {
-                // Same glyphs and colour: keep the node, move it to the new rest position.
+              if (existing != null && existing.appearance == view.appearanceOf(newLayout.text, op.newRange)) {
+                // Same glyphs and style: keep the node, move it to the new rest position.
                 existing.range = op.newRange
                 existing.shift(-offsetX, -offsetY)
                 existing
               } else {
-                // Different glyphs or colour: redraw from the new text.
+                // Different glyphs or style: redraw from the new text.
                 newSegment(op.newRange).also {
                   it.partner = existing?.partner
                   if (existing != null) it.carryOnFrom(existing)
@@ -464,7 +439,7 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
                     (existing.role == SegmentRole.SETTLE &&
                         existing.from.opacity < 0.001f &&
                         existing.lookAt(now).opacity < motion.takeoverOpacity)
-            val isReplaced = op.staggerIndex < 64 && (insertedIndices and (1L shl op.staggerIndex)) != 0L
+            val isReplaced = op.staggerIndex in insertedIndices
             if ((isYoung || landsNow) && isReplaced) {
               // Replaced before it showed (or by a change that lands): its replacement takes over
               // its timeline.
@@ -500,13 +475,7 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
         lastStartMs = max(lastStartMs, startMs)
       }
     }
-    if (!reaims) {
-      // Minimum interval: automatic is "this transition has landed" (its stagger spread plus a
-      // segment's landing time). Counted from the transition's start (after its delay).
-      nextRetargetMs =
-          if (options.minIntervalSeconds >= 0) baseMs + (options.minIntervalSeconds * 1000).roundToLong()
-          else lastStartMs + (TextTransitionTiming.landingTime(duration) * 1000).toLong()
-    }
+    if (!reaims) lastStaggerSpreadMs = lastStartMs - baseMs
 
     // Leaving segments stay at their own x, so when the width changes an arrival can land on an
     // old glyph that is still waiting for its turn, or a kept one can move over it. That glyph
@@ -541,7 +510,6 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
     }
     releaseStalePartners()
     endMs = max(now, max(current.maxOfOrNull { it.endMs } ?: now, leaving.maxOfOrNull { it.endMs } ?: now))
-    view.invalidate()
   }
 
   /** Drops partners that are no longer on screen (what iOS's weak `partner` does). */
@@ -553,15 +521,13 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
   }
 
   /**
-   * Frees the display lists of every node (segments, blur groups) once nothing draws them: call
-   * only after the last frame, when the view records RN's text instead, so the native memory
+   * Frees the display lists of every node once nothing draws them: call
+   * only when the view records RN's text instead, so the native memory
    * (and the old-text nodes they draw) goes now, not at the next GC.
    */
   fun release() {
-    for (segment in current) segment.node.discardDisplayList()
-    for (segment in leaving) segment.node.discardDisplayList()
-    for (node in levelNodes) node?.discardDisplayList()
-    for (list in levelSegments) list.clear()
+    for (segment in current) segment.discard()
+    for (segment in leaving) segment.discard()
     current.clear()
     leaving.clear()
   }
@@ -602,81 +568,45 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
     return true
   }
 
-  /** Draws the current frame; returns false once everything has settled or left. */
-  fun draw(canvas: Canvas): Boolean {
+  /** Draws the current frame. */
+  fun draw(canvas: Canvas) {
     val now = AnimationUtils.currentAnimationTimeMillis()
     if (leaving.removeAll { now >= it.endMs }) releaseStalePartners()
-    val isActive = leaving.isNotEmpty() || current.any { now < it.endMs }
-    // Once settled, RN's own text drawing takes over (identical to <Text>).
-    if (!isActive) return false
 
-    for (list in levelSegments) list.clear()
-    var maxBlur = 0f
-    for (segment in leaving) place(segment, now)
-    for (segment in current) place(segment, now)
-    for (list in levelSegments) for (segment in list) maxBlur = max(maxBlur, segment.maxBlur)
-
-    for (level in BLUR_LEVELS - 1 downTo 1) {
-      val segments = levelSegments[level]
-      if (segments.isEmpty()) {
-        // Not drawn this frame: don't keep last frame's segments alive through its recording.
-        levelNodes[level]?.discardDisplayList()
-        continue
-      }
-      val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) blurEffect(level, maxBlur) else null
-      if (effect == null) {
-        for (segment in segments) canvas.drawRenderNode(segment.node)
-        continue
-      }
-      val group = levelNodes[level] ?: RenderNode("JBTextBlurLevel").also { levelNodes[level] = it }
-      // A RenderEffect only renders inside its node's bounds, so the group covers every segment
-      // of this level where it is drawn now (leaving ones keep their old x, arriving ones their
-      // new one), not the view's current size: after `.89 → ''` the view has no width while the
-      // old glyphs are still rising out.
-      levelBounds.setEmpty()
-      for (segment in segments) unionDrawnBounds(segment.node, levelBounds)
-      val padding = ceil(3 * maxBlur)
-      val groupLeft = floor(levelBounds.left - padding).toInt()
-      val groupTop = floor(levelBounds.top - padding).toInt()
-      group.setPosition(groupLeft, groupTop, ceil(levelBounds.right + padding).toInt(), ceil(levelBounds.bottom + padding).toInt())
-      group.clipToBounds = false
-      group.setRenderEffect(effect)
-      val recording = group.beginRecording()
-      recording.translate(-groupLeft.toFloat(), -groupTop.toFloat())
-      for (segment in segments) recording.drawRenderNode(segment.node)
-      group.endRecording()
-      canvas.drawRenderNode(group)
-    }
-    for (segment in levelSegments[0]) canvas.drawRenderNode(segment.node)
-    return true
+    for (segment in leaving) segment.draw(canvas, segment.lookAt(now))
+    for (segment in current) segment.draw(canvas, segment.lookAt(now))
   }
 
-  /** Applies the segment's look to its node and files it under its blur level. */
-  private fun place(segment: TextSegment, now: Long) {
-    val look = segment.lookAt(now)
-    val node = segment.node
-    node.translationX = segment.shiftX + look.translateX
-    node.translationY = segment.shiftY + look.translateY
-    node.scaleX = look.scale
-    node.scaleY = look.scale
-    node.alpha = look.opacity
-    if (look.opacity <= INVISIBLE_OPACITY) return
-    levelSegments[if (segment.maxBlur > 0f) blurLevel(look.blur) else 0].add(segment)
+  /** The segments of the view's text, as [layout] draws it. */
+  private fun recorder(layout: Layout, blurScale: Float): (IntRange) -> TextSegment {
+    val originX = view.totalPaddingLeft.toFloat()
+    val originY = view.totalPaddingTop.toFloat()
+    val drawnText = view.recordText(layout)
+    val paint = view.textPaint()
+    return { range ->
+      val rect = textRect(layout, originX, originY, range)
+      val wholeText = range.first == 0 && range.last + 1 == layout.text.length
+      val blurred = if (blurScale > 0) BlurredGlyphs(layout, originX, originY, range, rect, paint) else null
+      record(rect, range, blurScale, wholeText, view.appearanceOf(layout.text, range), drawnText, blurred, 0f, 0f)
+    }
   }
 
   /**
-   * A RenderNode around [rect] (view coordinates) with room for ink and blur. Shaping comes from
-   * the whole line, so joined scripts stay joined; the clip is widened vertically for diacritics.
+   * A RenderNode around [rect] (view coordinates) with room for ink and blur. It shows its part of
+   * [drawnText], which was drawn [textX], [textY] from here. Shaping comes from the whole line, so joined scripts stay joined; the clip is widened vertically for diacritics.
    */
   private fun record(
       rect: RectF,
       range: IntRange,
-      motion: SegmentMotion,
+      blurScale: Float,
       wholeText: Boolean,
-      text: String,
-      draw: (Canvas) -> Unit,
+      appearance: TextAppearance,
+      drawnText: RenderNode?,
+      blurred: BlurredGlyphs?,
+      textX: Float,
+      textY: Float,
   ): TextSegment {
-    val maxBlur = motion.blurScale * min(10f * density, max(2f * density, rect.height() * 0.15f))
+    val maxBlur = blurScale * min(10f * density, max(2f * density, rect.height() * 0.15f))
     val padding = max(3 * maxBlur, rect.height() * 0.35f)
     val bounds =
         RectF(floor(rect.left - padding), floor(rect.top - padding), ceil(rect.right + padding), ceil(rect.bottom + padding))
@@ -685,14 +615,17 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
     node.setPosition(bounds.left.toInt(), bounds.top.toInt(), bounds.right.toInt(), bounds.bottom.toInt())
     node.pivotX = rect.centerX() - bounds.left
     node.pivotY = rect.centerY() - bounds.top
+    // One glyph has nothing that overlaps: it fades without an offscreen pass.
+    node.setHasOverlappingRendering(range.first != range.last)
     val recording = node.beginRecording()
     recording.translate(-bounds.left, -bounds.top)
     if (!wholeText) {
       val inkPadding = rect.height() * 0.35f
       recording.clipRect(rect.left, rect.top - inkPadding, rect.right, rect.bottom + inkPadding)
     }
-    draw(recording)
+    recording.translate(textX, textY)
+    if (drawnText != null) recording.drawRenderNode(drawnText)
     node.endRecording()
-    return TextSegment(node, RectF(rect), range, maxBlur, text, view.currentTextColor)
+    return TextSegment(node, blurred, textX, textY, RectF(rect), range, maxBlur, appearance)
   }
 }

@@ -14,6 +14,10 @@
     "ios",
     "cpp",
     "react-native-animateable-text.podspec",
+    "!android/build",
+    "!android/.gradle",
+    "!android/local.properties",
+    "!**/.DS_Store",
     "!lib/typescript/example",
     "!**/__tests__",
     "!**/__fixtures__",
@@ -22,10 +26,11 @@
   ],
   "scripts": {
     "test": "jest",
-    "typescript": "tsc --noEmit",
+    "typescript": "tsc --noEmit -p tsconfig.build.json",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "prepare": "bob build",
     "release": "dotenv release-it --",
+    "push-build": "scripts/push-build.sh",
     "example": "yarn --cwd example",
     "pods": "cd example && pod-install --quiet",
     "bootstrap": "yarn example && yarn && yarn pods"

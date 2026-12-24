@@ -14,10 +14,9 @@ class JBAnimatedTextViewManager : ReactTextViewManager() {
 
   override fun createViewInstance(context: ThemedReactContext): ReactTextView = JBAnimatedTextView(context)
 
-  override fun updateExtraData(view: ReactTextView, extraData: Any) {
-    (view as? JBAnimatedTextView)?.prepareForTextChange()
-    super.updateExtraData(view, extraData)
-    (view as? JBAnimatedTextView)?.onTextApplied()
+  override fun onAfterUpdateTransaction(view: ReactTextView) {
+    super.onAfterUpdateTransaction(view)
+    (view as? JBAnimatedTextView)?.onPropsUpdated()
   }
 
   override fun prepareToRecycleView(reactContext: ThemedReactContext, view: ReactTextView): ReactTextView? {
@@ -30,6 +29,11 @@ class JBAnimatedTextViewManager : ReactTextViewManager() {
   @ReactProp(name = "transitionKey")
   fun setTransitionKey(view: ReactTextView, key: Dynamic?) {
     (view as? JBAnimatedTextView)?.transitionKey = TransitionKey.fromDynamic(key)
+  }
+
+  @ReactProp(name = "changeKey")
+  fun setChangeKey(view: ReactTextView, key: Dynamic?) {
+    (view as? JBAnimatedTextView)?.changeKey = TransitionKey.fromDynamic(key)
   }
 
   @ReactProp(name = "contentTransitionType")
@@ -63,6 +67,10 @@ class JBAnimatedTextViewManager : ReactTextViewManager() {
   @ReactProp(name = "contentTransitionDelay", defaultFloat = 0f)
   fun setContentTransitionDelay(view: ReactTextView, delayMs: Float) =
       view.content { copy(delaySeconds = max(0f, delayMs) / 1000.0) }
+
+  @ReactProp(name = "contentTransitionNeighbours")
+  fun setContentTransitionNeighbours(view: ReactTextView, neighbours: String?) =
+      view.content { copy(glidesNeighbours = neighbours == "glide") }
 
   @ReactProp(name = "revealType")
   fun setRevealType(view: ReactTextView, type: String?) =

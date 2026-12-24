@@ -5,14 +5,15 @@
  * leave) stay where they were relative to the nearest scroll container's content, or the root
  * when there is none, whatever moved: the view, its parent or any ancestor (e.g. a pill that
  * shrinks while the text's frame inside it stays the same). Measured before RN applies a change
- * (prepareForTextChange: a Fabric batch applies every state update before any layout), again
- * when the change is drawn, and on every frame while a transition runs.
+ * (a Fabric batch applies every state update before any layout), again when RN has laid it out,
+ * and on every frame while a transition runs.
  * Scrolling the container changes none of it, so glyphs scroll with the content. Mirrors
  * ios/JBTextAnchor.mm.
  */
 
 package com.reactnativereanimatedtext
 
+import android.graphics.RectF
 import android.os.Build
 import android.view.View
 import android.view.ViewParent
@@ -124,7 +125,21 @@ internal class TextAnchor(private val view: View) {
     }
   }
 
-  private companion object {
+  companion object {
+    private const val OFF_SCREEN_MARGIN_DP = 100
+
+    /** Whether [rect] of [view] is in its window, or close to it. */
+    fun isOnScreen(view: View, rect: RectF): Boolean {
+      if (!view.isAttachedToWindow) return false
+      val origin = IntArray(2).also(view::getLocationInWindow)
+      val margin = OFF_SCREEN_MARGIN_DP * view.resources.displayMetrics.density
+      val window = view.rootView
+      return rect.left + origin[0] < window.width + margin &&
+          rect.right + origin[0] > -margin &&
+          rect.top + origin[1] < window.height + margin &&
+          rect.bottom + origin[1] > -margin
+    }
+
     /**
      * Whether [parent] scrolls its content (RN's ScrollView / horizontal ScrollView,
      * NestedScrollView, RecyclerView): positions are measured in its content, so scrolling never

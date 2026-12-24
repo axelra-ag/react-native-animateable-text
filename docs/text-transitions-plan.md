@@ -181,8 +181,7 @@ Decided per change from RN's own layout of the old and the new text (pure functi
 - **Segment rects:** `Layout.getPrimaryHorizontal`, `getLineForOffset`, `getLineTop/Bottom`.
 - **Segment pixels:** record `layout.draw(canvas)` clipped to the segment into one
   `RenderNode` per segment (API 29+).
-- **Blur:** `RenderEffect.createBlurEffect` on the RenderNode (API 31+). API < 31: no blur,
-  same motion. (Malaa's minSdk is 30, so only Android 11 loses blur.)
+- **Blur:** a `BlurMaskFilter` on the glyphs' paint (API 29+, like the transitions).
 - **Timing:** AndroidX `SpringAnimation`, same parameters as iOS.
 - Package `minSdkVersion` stays 21; transitions are a no-op below 29.
 
@@ -301,7 +300,7 @@ Core Image.
 rect: `TextView` reuses its `BoringLayout` for single-line text, so the old `Layout` object is
 mutated by the update. Segments are `RenderNode`s (old: the recording clipped to the segment;
 new: the new layout clipped to the segment), animated by a `ValueAnimator` with the shared
-spring; blur via `RenderEffect` (API 31+). The static text is the new layout drawn with the
+spring; blur in the glyphs' paint (`BlurredGlyphs`). The static text is the new layout drawn with the
 animated segments clipped out.
 
 **Fallbacks.** Whole-text cross-fade when `numberOfLines` is set, `adjustsFontSizeToFit` is on,
@@ -329,7 +328,7 @@ mid-transition snaps the current one to its end and starts from there.
   reflected by the in-flight segments until it ends (iOS redraws them, see the 0.19.4 engine pass).
 - Android clips each segment horizontally at its rect, so glyph ink that overhangs a
   neighbour (italics) can be cut during the animation (not at rest).
-- Android < 12 has no blur; Android < 10 and iOS without the RN internals have no transition.
+- Android: emoji fade without blurring. Android < 10 and iOS without the RN internals have no transition.
 - Not yet tested: Reduce Motion paths, recycling in lists, RN's `enablePreparedTextLayout`.
 
 ## Retargeting (interruption) — done
@@ -1167,6 +1166,49 @@ Same curves, timings and final pixels; less work per change, and fixes for what 
   `blur` (40 texts: 29.6 → 21.5 ms), but slower for `roll`, whose light blur has one kernel for all
   levels and so one shared image: three images instead (120 texts, `bench?kind=toggle&count=120`:
   drawing 21.1 → 25.3 ms; Malaa's longest hide frame about 40 → 45 ms).
+
+### Android caught up with iOS (2026-12-23)
+
+- **Decisions moved from `onDraw` to right before the frame draws** (`TransitionFrames`, one
+  `OnPreDrawListener` per window). `onDraw` only knew one view, ran after its neighbours had drawn, and
+  never ran for a view that wasn't drawn: a change off screen stayed pending and played when the
+  text was scrolled to. Now every text of a frame shares one clock, held changes are released
+  together, and off-screen changes swap at once.
+- **New on Android:** `neighbours: 'glide'`, `changeKey`, an explicit `minInterval` that also holds
+  changes during the delay, redrawing a restyled text mid-transition.
+- **Updates in one frame are one change:** the second used to overwrite the captured text, so the
+  transition started from a text nobody had seen.
+- **Kept glyphs compare the paint their spans give them** (`TextAppearance`): Fabric puts the colour in
+  spans, so comparing `currentTextColor` kept digits in their old colour.
+- **Glides:** RN's Android views have no layer to animate. `View.setAnimationMatrix` moves a view
+  without touching `transform` (API 29, like the transitions); the background's bounds resize its
+  box, and RN clips to those too.
+- **Blur comes from the font cache** (`BlurredGlyphs`): a `BlurMaskFilter` on the paint, as in a text
+  shadow, instead of a `RenderEffect` on one group node per level. That was a few offscreen passes
+  per text in every frame; now a blurred digit is drawn like a sharp one. 60 amounts, `roll`,
+  release build on the emulator, render thread: mount 285 → 51 ms, hide 1,403 → 603, value changes
+  2,655 → 965 (with no blur at all: 68, 539, 866); median frame 30 → 23 ms. It also works on Android
+  10 and 11. A range is drawn by itself (`drawTextRun`), not cut out of its line: a blur would lose
+  its edges and take in its neighbours'. Its strength is worked out from iOS's tent; it was about
+  40% too weak.
+- **Tried and dropped: the blurred glyphs of a text kept as one image** (compositing layer, like
+  iOS's strip). One blur per text per change instead of per frame, but every image is another
+  texture and another pass: value changes 2,419 ms, and 60 MB more.
+- **Android empties a `RenderNode` that isn't drawn in a frame.** What can't be recorded again (a
+  segment's sharp glyphs) is drawn along at alpha 0 while it waits or shows blurred. When the app
+  comes back from the background they are gone: RN's text takes over (`isLost`).
+- **The whole new text is recorded once** and every segment shows its part, instead of one
+  `layout.draw` per segment.
+- **Text without transitions costs what it did in 0.19.3:** nothing is captured, compared or observed.
+- **A held change keeps its text's transition alive.** The riyal lands before the interval is up; its
+  transition ended and dropped the held change, so it jumped where iOS glides.
+- **A view's text counts from its first layout** (`hasLayout`). RN may mount a view with an empty text
+  and set the real one in the same batch, which played as `'' → text`.
+- **Also:** `overflow: 'hidden'` clips a transition; a text that moves to another parent carries its
+  transition on; a recycled view starts with default options; a `transitionKey` counts as used only by
+  a real text change.
+- **Direction marks** (both platforms) go with the next character. Apps need them on Android to keep
+  `.80` in order in RTL, and they counted as a position: the wave ran one step late.
 
 ## Housekeeping (separate small PRs)
 

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { ScrollView, Text, View } from 'react-native';
+import { Modal, ScrollView, Text, View } from 'react-native';
 import AnimateableText, { PlainAnimateableText } from 'react-native-animateable-text';
 import { useAnimatedProps, useFrameCallback, useSharedValue, type SharedValue } from 'react-native-reanimated';
 import { formatAmount } from '../animated/formatUtils';
@@ -339,6 +339,58 @@ function LabelCheck({ transition }: BenchProps) {
   ));
 }
 
+// Not a bench: what an app does to a text while it rolls (`kind=edge`), each row next to a label that
+// glides: recoloured, resized, inside a box that clips, right-to-left with a direction mark, changed
+// twice in one frame, unmounted. `gap=1`: all of it in a modal, which is a window of its own.
+function EdgeCheck({ gap }: BenchProps) {
+  const [isEnd, setEnd] = React.useState(false);
+  const [isRestyled, setRestyled] = React.useState(false);
+  const [twice, setTwice] = React.useState('0');
+  React.useEffect(() => {
+    const change = setTimeout(() => {
+      setEnd(!isEnd);
+      setTwice('55,555');
+      requestAnimationFrame(() => setTwice(isEnd ? '0' : '1,243,000'));
+    }, 1300);
+    const restyle = setTimeout(() => setRestyled(isEnd), 150);
+    return () => {
+      clearTimeout(change);
+      clearTimeout(restyle);
+    };
+  }, [isEnd]);
+  const amount = isEnd ? '1,243,000' : '0';
+  const transition = { ...MALAA_ROLL, neighbours: 'glide' } as const;
+  const rows: Record<string, React.ReactNode> = {
+    plain: <AnimateableText text={amount} contentTransition={transition} style={{ fontSize: 24 }} />,
+    color: <AnimateableText text={amount} contentTransition={transition} style={{ fontSize: 24, color: isRestyled ? 'red' : 'blue' }} />,
+    size: <AnimateableText text={amount} contentTransition={transition} style={{ fontSize: isRestyled ? 30 : 20 }} />,
+    clip: (
+      <View style={{ overflow: 'hidden', borderRadius: 8 }}>
+        <AnimateableText text={amount} contentTransition={transition} style={{ fontSize: 24 }} />
+      </View>
+    ),
+    mark: (
+      <View style={{ direction: 'ltr', flexDirection: 'row' }}>
+        <AnimateableText text={amount} contentTransition={transition} style={{ fontSize: 24 }} />
+        <AnimateableText text={isEnd ? '\u200E.89' : ''} contentTransition={{ ...transition, delay: 360 }} style={{ fontSize: 16, writingDirection: 'rtl' }} />
+      </View>
+    ),
+    twice: <AnimateableText text={twice} contentTransition={transition} style={{ fontSize: 24 }} />,
+    gone: isRestyled === isEnd ? <AnimateableText text={amount} contentTransition={transition} reveal="roll" style={{ fontSize: 24 }} /> : null,
+  };
+  const content = (
+    <View style={{ flex: 1, paddingTop: 70, backgroundColor: 'white' }}>
+      {Object.entries(rows).map(([name, row]) => (
+        <View key={name} style={{ direction: 'rtl', flexDirection: 'row', height: 60, paddingHorizontal: 20 }}>
+          {row}
+          <Text style={{ fontSize: 16 }}> {name}</Text>
+        </View>
+      ))}
+    </View>
+  );
+  return gap ? <Modal>{content}</Modal> : <View style={{ width: '100%', height: '100%' }}>{content}</View>;
+}
+
 const BENCHES: Record<string, React.ComponentType<BenchProps>> = {
   toggle: ToggleBench,
   scrub: ScrubBench,
@@ -352,9 +404,10 @@ const BENCHES: Record<string, React.ComponentType<BenchProps>> = {
   wave: ColumnCheck,
   pair: PairCheck,
   label: LabelCheck,
+  edge: EdgeCheck,
 };
 
-/** `animateabletext://bench?kind=toggle|scrub|idle|mount|press|chain|list|pill|column|wave|pair|label&count=100&transition=roll&impl=rn|plain` */
+/** `animateabletext://bench?kind=toggle|scrub|idle|mount|press|chain|list|pill|column|wave|pair|label|edge&count=100&transition=roll&impl=rn|plain` */
 export function BenchScreen({ params }: { params: Record<string, string> }) {
   const Bench = BENCHES[params.kind] ?? ToggleBench;
   return (

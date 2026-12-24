@@ -35,7 +35,7 @@ namespace {
 
 struct Segment {
   NSRange range;
-  NSString *text;
+  NSString *text; // without direction marks
 };
 
 // Letters of scripts whose glyphs join their neighbours. Splitting these per
@@ -52,6 +52,16 @@ bool isWhitespace(unichar c)
   return [[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:c];
 }
 
+// Invisible marks that only set the direction of the text around them (LRM, RLM, ALM, embeddings,
+// isolates). They go with the character after them (the last ones: before) and never count as a
+// change or as a position in the wave.
+NSCharacterSet *directionMarks()
+{
+  static NSCharacterSet *marks =
+      [NSCharacterSet characterSetWithCharactersInString:@"\u200E\u200F\u061C\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069"];
+  return marks;
+}
+
 std::vector<Segment> segmentText(NSString *text, JBTextTransitionUnit unit)
 {
   __block std::vector<Segment> segments;
@@ -60,21 +70,36 @@ std::vector<Segment> segmentText(NSString *text, JBTextTransitionUnit unit)
     return segments;
   }
   __block bool previousJoins = false;
+  __block NSUInteger marksStart = NSNotFound;
   [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
                            options:NSStringEnumerationByComposedCharacterSequences
                         usingBlock:^(NSString *grapheme, NSRange range, NSRange, BOOL *) {
                           unichar first = [grapheme characterAtIndex:0];
+                          if ([directionMarks() characterIsMember:first]) {
+                            if (marksStart == NSNotFound) marksStart = range.location;
+                            return;
+                          }
                           // Auto: joining letters group. Word: everything but whitespace groups.
                           bool joins = unit == JBTextTransitionUnitWord ? !isWhitespace(first) : isJoiningLetter(first);
-                          if (joins && previousJoins && !segments.empty()) {
-                            Segment &last = segments.back();
-                            last.range.length = NSMaxRange(range) - last.range.location;
-                            last.text = [text substringWithRange:last.range];
+                          if (joins && previousJoins) {
+                            NSRange &last = segments.back().range;
+                            last.length = NSMaxRange(range) - last.location;
                           } else {
-                            segments.push_back({range, grapheme});
+                            NSUInteger start = MIN(marksStart, range.location);
+                            segments.push_back({NSMakeRange(start, NSMaxRange(range) - start), nil});
                           }
+                          marksStart = NSNotFound;
                           previousJoins = joins;
                         }];
+  if (marksStart != NSNotFound) {
+    if (segments.empty()) segments.push_back({NSMakeRange(0, 0), nil});
+    segments.back().range.length = text.length - segments.back().range.location;
+  }
+  for (Segment &segment : segments) {
+    segment.text = [text substringWithRange:segment.range];
+    if ([segment.text rangeOfCharacterFromSet:directionMarks()].location == NSNotFound) continue;
+    segment.text = [[segment.text componentsSeparatedByCharactersInSet:directionMarks()] componentsJoinedByString:@""];
+  }
   return segments;
 }
 

@@ -75,8 +75,7 @@ enum class TextTransitionScope {
 }
 
 /**
- * What a text change does. Decided by the view ([JBAnimatedTextView] `prepareForTextChange` +
- * `onDraw`); pure so both platforms share fixtures/text-change-decisions.tsv. Mirrors
+ * What a text change does. Decided by the view ([JBAnimatedTextView] `applyChange`); pure so both platforms share fixtures/text-change-decisions.tsv. Mirrors
  * `JBTextChangeDecision` in ios/JBTextTransitionPlan.h.
  */
 enum class TextChangeDecision {
@@ -266,6 +265,7 @@ class TextTransitionPlan(
   }
 }
 
+/** [text]: without direction marks. */
 private data class Segment(val range: IntRange, val text: String)
 
 // Positions in logical order: a KEPT op is one position; a run of REMOVED ops followed by
@@ -348,28 +348,40 @@ private fun graphemeRanges(text: String): List<IntRange> {
   return ranges
 }
 
+// Invisible marks that only set the direction of the text around them (LRM, RLM, ALM, embeddings,
+// isolates). They go with the character after them (the last ones: before) and never count as a
+// change or as a position in the wave.
+private fun isDirectionMark(c: Char): Boolean =
+    c == '\u200E' || c == '\u200F' || c == '\u061C' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
+
 private fun segmentText(text: String, unit: TextTransitionUnit): List<Segment> {
   if (unit == TextTransitionUnit.WHOLE) {
     return if (text.isEmpty()) emptyList() else listOf(Segment(text.indices, text))
   }
-  val segments = mutableListOf<Segment>()
+  val ranges = mutableListOf<IntRange>()
   var previousJoins = false
+  var marksStart = -1
   for (grapheme in graphemeRanges(text)) {
-    val start = grapheme.first
-    val end = grapheme.last + 1
+    val first = text[grapheme.first]
+    if (isDirectionMark(first)) {
+      if (marksStart < 0) marksStart = grapheme.first
+      continue
+    }
+    val start = if (marksStart < 0) grapheme.first else marksStart
+    marksStart = -1
     // Auto: joining letters group. Word: everything but whitespace groups.
-    val joins = if (unit == TextTransitionUnit.WORD) !text[start].isWhitespace() else isJoiningLetter(text[start])
-    if (joins && previousJoins && segments.isNotEmpty()) {
-      val last = segments.removeAt(segments.size - 1)
-      val range = last.range.first until end
-      segments.add(Segment(range, text.substring(range)))
+    val joins = if (unit == TextTransitionUnit.WORD) !first.isWhitespace() else isJoiningLetter(first)
+    if (joins && previousJoins) {
+      ranges[ranges.size - 1] = ranges.last().first..grapheme.last
     } else {
-      val range = start until end
-      segments.add(Segment(range, text.substring(range)))
+      ranges.add(start..grapheme.last)
     }
     previousJoins = joins
   }
-  return segments
+  if (marksStart >= 0) {
+    if (ranges.isEmpty()) ranges.add(text.indices) else ranges[ranges.size - 1] = ranges.last().first..text.lastIndex
+  }
+  return ranges.map { range -> Segment(range, text.substring(range).filterNot(::isDirectionMark)) }
 }
 
 private fun digitValue(c: Char): Int {

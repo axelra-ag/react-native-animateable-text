@@ -165,7 +165,7 @@ Text changes can animate natively, without per-frame JS (types and defaults: `sr
 
 - `contentTransition`: how a text change animates (`type`, `duration`, `direction`, `unit`,
   `stagger`, `scope`, `minInterval`, `delay`). Off (`'none'`) by default.
-  `neighbours: 'glide'` (iOS) slides the views around the text to their new place with the same
+  `neighbours: 'glide'` slides the views around the text to their new place with the same
   timing, instead of jumping, when the change resizes it. Layout is final from the first frame.
 - `scope`: which characters animate, for every type. `changed` (default): only what changed, the
   rest stays or slides to its new place. `all` (default for `roll`): every character, unchanged
@@ -215,7 +215,7 @@ const animatedProps = useAnimatedProps(() => ({
 - The same applies to every change when `contentTransition` is `'none'` (e.g. while a `reveal`
   plays).
 
-### `changeKey` (iOS)
+### `changeKey`
 
 Changing it counts as a text change even when `text` stays the same. Use it when several texts show
 parts of one value (`1,234` and `.50`) and should always animate together.

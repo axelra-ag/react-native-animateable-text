@@ -79,7 +79,7 @@ export type ContentTransition =
        * spread plus ~0.65 × duration), so the text stays readable while it changes quickly; the
        * others don't wait. Changes that don't animate (`transitionKey` unchanged) are never
        * held: they land the running transition.
-       * On iOS an explicit interval also holds changes that arrive during `delay`.
+       * An explicit interval also holds changes that arrive during `delay`.
        */
       minInterval?: number;
       /**
@@ -96,7 +96,7 @@ export type ContentTransition =
       /** Defaults to `auto`. */
       unit?: ContentTransitionUnit;
       /**
-       * iOS only. What the views around the text do when the change resizes it: `jump` straight to
+       * What the views around the text do when the change resizes it: `jump` straight to
        * their new place (default), or `glide` there with the transition's delay and duration. The
        * layout is final from the first frame either way. Vertical moves always jump.
        */
@@ -163,7 +163,7 @@ export type AnimateableTextProps = Omit<NativeTextProps, "children"> & {
    */
   transitionKey?: TransitionKey;
   /**
-   * iOS only. Changing it counts as a text change even when `text` stays the same, so texts that
+   * Changing it counts as a text change even when `text` stays the same, so texts that
    * show parts of one value (`SAR`, `1,234`, `.50`) animate together.
    */
   changeKey?: TransitionKey;

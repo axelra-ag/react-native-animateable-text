@@ -112,10 +112,13 @@ folly::dynamic CParagraphProps::getDiffProps(const Props* prevProps) const { // 
   JB_DIFF_PROP(contentTransitionScope);
   JB_DIFF_PROP(contentTransitionMinInterval);
   JB_DIFF_PROP(contentTransitionDelay);
-  if (transitionKey != oldProps->transitionKey) {
-    // Android re-reads it as a string; equal keys still give equal strings.
-    result["transitionKey"] = transitionKey.value.empty() ? folly::dynamic(nullptr) : folly::dynamic(transitionKey.value);
-  }
+  JB_DIFF_PROP(contentTransitionNeighbours);
+  // Android re-reads keys as strings; equal keys still give equal strings.
+#define JB_DIFF_KEY(name) \
+  if (name != oldProps->name) result[#name] = name.value.empty() ? folly::dynamic(nullptr) : folly::dynamic(name.value)
+  JB_DIFF_KEY(transitionKey);
+  JB_DIFF_KEY(changeKey);
+#undef JB_DIFF_KEY
   JB_DIFF_PROP(revealType);
   JB_DIFF_PROP(revealDuration);
   JB_DIFF_PROP(revealDirection);
