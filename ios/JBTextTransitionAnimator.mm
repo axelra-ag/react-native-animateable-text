@@ -4,6 +4,7 @@
 
 #import "JBTextTransitionAnimator.h"
 
+#import "JBTextAnchor.h"
 #import "JBTextTransitionTiming.h"
 
 #include <algorithm>
@@ -158,6 +159,22 @@ Track makeTrack(CGFloat duration, int blurLevels, LookAt lookAt)
 }
 
 } // namespace
+
+#pragma mark - Layer
+
+/// Holds a transition's segments. It is laid out in the commit that first shows them.
+@interface JBTextTransitionLayer : CALayer
+@end
+
+@implementation JBTextTransitionLayer
+
+- (void)layoutSublayers
+{
+  [super layoutSublayers];
+  [JBTextAnchor willCommit];
+}
+
+@end
 
 #pragma mark - Segment
 
@@ -602,7 +619,8 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
 
   if (!_container) {
     _provisionalStart = now;
-    _container = [CALayer layer];
+    _container = [JBTextTransitionLayer layer];
+    [_container setNeedsLayout];
     _container.masksToBounds = NO;
     [_parent addSublayer:_container];
   } else {

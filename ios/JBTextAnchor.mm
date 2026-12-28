@@ -46,6 +46,19 @@ Anchor anchorOf(UIView *view)
   return anchor;
 }
 
+void commitChanges()
+{
+  // New transitions start in one transaction: without it each text would commit on its own.
+  BOOL startsTransitions = changeTime != 0;
+  CFTimeInterval now = keepsChangeTime ? changeTime : CACurrentMediaTime();
+  changeTime = 0;
+  keepsChangeTime = NO;
+  if (startsTransitions) [CATransaction begin];
+  for (JBTextAnchor *anchor in following.allObjects) [anchor commitAt:now];
+  [JBNeighbourGlide commit];
+  if (startsTransitions) [CATransaction commit];
+}
+
 // Right before Core Animation commits (order 2000000), after this frame's updates (RN mounts,
 // Reanimated, UIKit), so the segments never lag a frame behind.
 void observeCommits()
@@ -53,15 +66,7 @@ void observeCommits()
   if (observer) return;
   observer = CFRunLoopObserverCreateWithHandler(
       kCFAllocatorDefault, kCFRunLoopBeforeWaiting | kCFRunLoopExit, true, 1999999, ^(CFRunLoopObserverRef, CFRunLoopActivity) {
-        // New transitions start in one transaction: without it each text would commit on its own.
-        BOOL startsTransitions = changeTime != 0;
-        CFTimeInterval now = keepsChangeTime ? changeTime : CACurrentMediaTime();
-        changeTime = 0;
-        keepsChangeTime = NO;
-        if (startsTransitions) [CATransaction begin];
-        for (JBTextAnchor *anchor in following.allObjects) [anchor commitAt:now];
-        [JBNeighbourGlide commit];
-        if (startsTransitions) [CATransaction commit];
+        commitChanges();
         if (following.anyObject) return;
         CFRunLoopObserverInvalidate(observer);
         CFRelease(observer);
@@ -106,6 +111,11 @@ void observeCommits()
 + (void)keepChangeTime
 {
   keepsChangeTime = changeTime != 0;
+}
+
++ (void)willCommit
+{
+  if (changeTime != 0) commitChanges();
 }
 
 + (BOOL)isRect:(CGRect)rect onScreenInView:(UIView *)view
