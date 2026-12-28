@@ -551,6 +551,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
               duration:(CGFloat)duration
                stagger:(CGFloat)stagger
                  delay:(CGFloat)delay
+           arriveDelay:(CGFloat)arriveDelay
                  lands:(BOOL)lands
                 bounds:(CGRect)bounds
             viewOffset:(CGPoint)viewOffset
@@ -713,7 +714,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
         start.scale = motion.minScale;
         start.opacity = 0;
         start.blur = motion.hasBlur() ? 1 : 0;
-        CFTimeInterval startTime = base + op.staggerIndex * staggerStep;
+        CFTimeInterval startTime = base + arriveDelay + op.staggerIndex * staggerStep;
         CGFloat segmentDuration = duration;
         JBTextSegment *young = takenOver[@(op.staggerIndex)];
         if (young) {
@@ -750,6 +751,7 @@ typedef NS_ENUM(NSInteger, JBSegmentRole) {
         } else {
           segment.partner = leftByIndex[@(op.staggerIndex)];
           [arriving addObject:segment];
+          lastStart = MAX(lastStart, startTime);
         }
         // The segment it replaces stays where it is (even if the slot moved); this one
         // arrives straight at its final place.

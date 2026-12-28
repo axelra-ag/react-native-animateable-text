@@ -40,6 +40,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// `delay` (seconds) shifts the whole schedule (leaving, kept and arriving segments); the text
 /// on screen stays as it is meanwhile. While the running transition is still in its delay, a
 /// new one joins it: it keeps that start and ignores its own `delay`.
+/// `arriveDelay` (seconds) shifts the arriving segments only.
 ///
 /// `lands`: the change may not animate (JBTextChangeDecisionLand / a Join that may not animate).
 /// It re-aims the running transition at `to` and keeps its end: no new clock, no stagger wave,
@@ -54,6 +55,7 @@ NS_ASSUME_NONNULL_BEGIN
               duration:(CGFloat)duration
                stagger:(CGFloat)stagger
                  delay:(CGFloat)delay
+           arriveDelay:(CGFloat)arriveDelay
                  lands:(BOOL)lands
                 bounds:(CGRect)bounds
             viewOffset:(CGPoint)viewOffset

@@ -77,6 +77,12 @@ export type ContentTransition = ContentTransitionType | {
      * one's length × `stagger`.
      */
     delay?: number;
+    /**
+     * Milliseconds the arriving characters wait after the leaving ones start (`delay` and
+     * `stagger` are added). With the `duration` or more, the old text is gone before the new
+     * one comes in, so they never overlap. Defaults to 0.
+     */
+    arriveDelay?: number;
     /** Defaults to `auto`. */
     unit?: ContentTransitionUnit;
     /**

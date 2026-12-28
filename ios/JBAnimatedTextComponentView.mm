@@ -37,6 +37,7 @@ struct JBTransitionOptions {
   /// < 0 automatic, 0 off, > 0 that long (seconds).
   CGFloat minInterval = -1;
   CGFloat delay = 0;
+  CGFloat arriveDelay = 0;
   BOOL glidesNeighbours = NO;
 };
 
@@ -171,6 +172,7 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
                   props.contentTransitionUnit, props.contentTransitionStagger, props.contentTransitionDelay);
   options.scope = [JBTextTransitionPlan scopeFromString:nsString(props.contentTransitionScope)];
   options.minInterval = seconds(props.contentTransitionMinInterval);
+  options.arriveDelay = seconds(MAX(0, props.contentTransitionArriveDelay));
   options.glidesNeighbours = options.mode != JBTextTransitionModeNone && props.contentTransitionNeighbours == "glide";
   return options;
 }
@@ -399,6 +401,7 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
   if (![_animator isWaitingToStartAt:[JBTextAnchor changeTime]]) {
     options.scope = JBTextTransitionScopeChanged;
     options.stagger = 0;
+    options.arriveDelay = 0;
   }
   [self transitionWithOptions:options lands:YES viewOffset:viewOffset];
 }
@@ -604,6 +607,7 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
                    duration:options.duration
                     stagger:options.stagger
                       delay:options.delay
+                arriveDelay:options.arriveDelay
                       lands:lands
                      bounds:self.bounds
                  viewOffset:viewOffset

@@ -39,6 +39,8 @@ internal data class TransitionOptions(
     /** < 0: automatic (the transition has landed), 0: off, > 0: that long. */
     val minIntervalSeconds: Double = -1.0,
     val delaySeconds: Double = 0.0,
+    /** Shifts the arriving segments only. */
+    val arriveDelaySeconds: Double = 0.0,
     /** neighbours: 'glide' ([NeighbourGlide]). */
     val glidesNeighbours: Boolean = false,
 )
@@ -214,6 +216,7 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
         if (isWaiting) transitionStartMs
         else now + (if (reaims) 0L else (max(0.0, options.delaySeconds) * 1000).roundToLong())
     val baseDelayMs = baseMs - now
+    val arriveDelayMs = (options.arriveDelaySeconds * 1000).roundToLong()
     val hurryDuration = TextTransitionTiming.hurryDuration(duration)
     if (!reaims) transitionStartMs = baseMs
     var lastStartMs = baseMs + (staggerStepMs * plan.maxStaggerIndex).toLong()
@@ -364,12 +367,13 @@ internal class TextTransitionAnimator(private val view: JBAnimatedTextView) {
                   opacity = 0f,
                   blur = if (motion.hasBlur) 1f else 0f,
               )
-          var startMs = baseMs + (op.staggerIndex * staggerStepMs).toLong()
+          var startMs = baseMs + arriveDelayMs + (op.staggerIndex * staggerStepMs).toLong()
           var segmentDuration = duration
           val young = takenOver[op.staggerIndex]
           if (young == null) {
             segment.partner = leftByIndex[op.staggerIndex]
             arriving.add(segment)
+            lastStartMs = max(lastStartMs, startMs)
           } else {
             if (landsNow) {
               // A change that lands replaces the glyph, not the motion: the new one carries on
