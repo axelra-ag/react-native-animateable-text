@@ -41,6 +41,7 @@ const viewConfig = {
     contentTransitionScope: true,
     contentTransitionMinInterval: true,
     contentTransitionDelay: true,
+    contentTransitionArriveDelay: true,
     contentTransitionNeighbours: true,
     // Any string / number / boolean / array: normalised natively (TransitionKey.h / .kt), so it
     // can also come from useAnimatedProps.
@@ -77,6 +78,7 @@ const toNativeTransitionProps = (transition: ContentTransition | undefined) => {
     // -1: until the running transition has landed.
     contentTransitionMinInterval: options.minInterval ?? (isRoll || scope !== "changed" ? -1 : 0),
     contentTransitionDelay: Math.max(0, options.delay ?? 0),
+    contentTransitionArriveDelay: Math.max(0, options.arriveDelay ?? 0),
     contentTransitionNeighbours: options.neighbours ?? "jump",
   };
 };

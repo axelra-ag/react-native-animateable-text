@@ -164,7 +164,8 @@ Text changes can animate natively, without per-frame JS (types and defaults: `sr
 ```
 
 - `contentTransition`: how a text change animates (`type`, `duration`, `direction`, `unit`,
-  `stagger`, `scope`, `minInterval`, `delay`). Off (`'none'`) by default.
+  `stagger`, `scope`, `minInterval`, `delay`, `arriveDelay`). Off (`'none'`) by default.
+  `arriveDelay` makes the new characters wait, so the old ones can leave first.
   `neighbours: 'glide'` slides the views around the text to their new place with the same
   timing, instead of jumping, when the change resizes it. Layout is final from the first frame.
 - `scope`: which characters animate, for every type. `changed` (default): only what changed, the

@@ -487,7 +487,7 @@ class JBAnimatedTextView(context: Context) : ReactTextView(context) {
   private fun landChange(running: TextTransitionAnimator, old: OldText, newLayout: Layout, now: Long) {
     var options = runningOptions.copy(delaySeconds = 0.0, minIntervalSeconds = 0.0)
     if (!running.isWaitingToStart(now)) {
-      options = options.copy(scope = TextTransitionScope.CHANGED, staggerSeconds = 0.0)
+      options = options.copy(scope = TextTransitionScope.CHANGED, staggerSeconds = 0.0, arriveDelaySeconds = 0.0)
     }
     run(old, newLayout, options, lands = true, now)
   }

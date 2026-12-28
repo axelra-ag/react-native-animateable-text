@@ -37,6 +37,7 @@ CParagraphProps::CParagraphProps( // EDITED
       JB_PROP(contentTransitionScope, {"all"}),
       JB_PROP(contentTransitionMinInterval, {-1}),
       JB_PROP(contentTransitionDelay, {0}),
+      JB_PROP(contentTransitionArriveDelay, {0}),
       JB_PROP(contentTransitionNeighbours, {"jump"}),
       JB_PROP(transitionKey, JBTransitionKey{}),
       JB_PROP(changeKey, JBTransitionKey{}),
@@ -76,6 +77,7 @@ void CParagraphProps::setProp( // EDITED
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionScope);
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionMinInterval);
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionDelay);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionArriveDelay);
     RAW_SET_PROP_SWITCH_CASE_BASIC(contentTransitionNeighbours);
     RAW_SET_PROP_SWITCH_CASE_BASIC(transitionKey);
     RAW_SET_PROP_SWITCH_CASE_BASIC(changeKey);
@@ -112,6 +114,7 @@ folly::dynamic CParagraphProps::getDiffProps(const Props* prevProps) const { // 
   JB_DIFF_PROP(contentTransitionScope);
   JB_DIFF_PROP(contentTransitionMinInterval);
   JB_DIFF_PROP(contentTransitionDelay);
+  JB_DIFF_PROP(contentTransitionArriveDelay);
   JB_DIFF_PROP(contentTransitionNeighbours);
   // Android re-reads keys as strings; equal keys still give equal strings.
 #define JB_DIFF_KEY(name) \

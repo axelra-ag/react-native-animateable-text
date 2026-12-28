@@ -68,6 +68,10 @@ class JBAnimatedTextViewManager : ReactTextViewManager() {
   fun setContentTransitionDelay(view: ReactTextView, delayMs: Float) =
       view.content { copy(delaySeconds = max(0f, delayMs) / 1000.0) }
 
+  @ReactProp(name = "contentTransitionArriveDelay", defaultFloat = 0f)
+  fun setContentTransitionArriveDelay(view: ReactTextView, delayMs: Float) =
+      view.content { copy(arriveDelaySeconds = max(0f, delayMs) / 1000.0) }
+
   @ReactProp(name = "contentTransitionNeighbours")
   fun setContentTransitionNeighbours(view: ReactTextView, neighbours: String?) =
       view.content { copy(glidesNeighbours = neighbours == "glide") }

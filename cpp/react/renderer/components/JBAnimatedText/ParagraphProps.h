@@ -65,6 +65,7 @@ class CParagraphProps : public ParagraphProps { // EDITED
   std::string contentTransitionScope{"all"};
   Float contentTransitionMinInterval{-1};
   Float contentTransitionDelay{0};
+  Float contentTransitionArriveDelay{0};
   std::string contentTransitionNeighbours{"jump"};
   JBTransitionKey transitionKey{};
   JBTransitionKey changeKey{};

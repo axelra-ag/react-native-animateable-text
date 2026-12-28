@@ -21,10 +21,10 @@ touching transition code and update it when a decision changes.
 
 `contentTransition` (`numeric` / `roll` / `blur` / `fade`, optional `duration` ms, `direction`,
 `unit`: `auto` / `word` / `whole`, `stagger` ms, `scope`: `all` / `numbers` / `changed`,
-`minInterval` ms, and `delay` ms) is normalised in JS into eight flat native props (`contentTransitionType`,
+`minInterval` ms, `delay` ms and `arriveDelay` ms) is normalised in JS into flat native props (`contentTransitionType`,
 `contentTransitionDuration`, `contentTransitionDirection`, `contentTransitionUnit`,
 `contentTransitionStagger`, `contentTransitionScope`, `contentTransitionMinInterval`,
-`contentTransitionDelay`), parsed in `CParagraphProps` (iOS) and
+`contentTransitionDelay`, `contentTransitionArriveDelay`), parsed in `CParagraphProps` (iOS) and
 `@ReactProp` setters (Android). `reveal` (`roll` / `numeric` / `blur` / `fade`, `duration`,
 `direction` `up`/`down`, `unit`, `stagger`, `delay` ms) becomes six more (`revealType`,
 `revealDuration`, `revealDirection`, `revealUnit`, `revealStagger`, `revealDelay`), and
@@ -95,6 +95,9 @@ touching transition code and update it when a decision changes.
   transition is in its delay (it re-aims instead), and its wait counts from the transition's
   start (after the delay). Two nodes side by side (Malaa's integer + decimals) read as one
   wave when the second's `delay` is the first's positions × its (capped) stagger step.
+- `arriveDelay` (`contentTransition`; default 0) shifts the arriving positions only, so the old text
+  can leave first. It counts in the automatic minimum interval; past the delay, a change that
+  lands ignores it.
 
 | Piece | iOS | Android |
 |---|---|---|
