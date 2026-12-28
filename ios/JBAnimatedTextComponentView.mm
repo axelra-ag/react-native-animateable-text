@@ -616,6 +616,7 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
   _displayed = [self current];
   _displayedSnapshot = to;
   _hasHeldChange = NO;
+  if (!_anchor) _anchor = [[JBTextAnchor alloc] initWithView:self];
   [_anchor trackAnimator:_animator];
 }
 
