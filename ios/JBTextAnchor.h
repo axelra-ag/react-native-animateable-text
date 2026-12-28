@@ -29,6 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// A running transition was re-aimed at `changeTime`: ones that start from rest before the same
 /// commit count from it too, instead of from the commit (`startAt:`).
 + (void)keepChangeTime;
+/// Core Animation is committing the changes (a new transition's layer is laid out). It may do so
+/// before the run loop observer runs: starting the transitions after that would play them twice.
++ (void)willCommit;
 
 /// Whether `rect` of `view` is in the view's window, or close enough to scroll in while a
 /// transition runs. What isn't swaps at once.

@@ -1093,7 +1093,9 @@ Same curves, timings and final pixels; less work per change, and fixes for what 
   props only when set.
 - **One clock per frame:** every text changed in one run loop turn counts from
   `[JBTextAnchor changeTime]`. A transition from rest is moved to the commit that shows it
-  (`startAt:`, the container's `timeOffset`), so its set-up time is not cut off its start.
+  (`startAt:`, the container's `timeOffset`), so its set-up time is not cut off its start. That
+  happens in the commit's layout pass (`JBTextTransitionLayer`) if it comes before the run loop
+  observer (Reanimated's updates): moving the start after a commit would play it twice.
 - **Anchor = layout only** (both platforms): transforms on the view or an ancestor are ignored, so a
   row that slides or scales carries its leaving glyphs along.
 - **RN's text view is only `hidden`** while segments are on screen. Core Animation still redraws it
