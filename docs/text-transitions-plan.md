@@ -1213,11 +1213,15 @@ Same curves, timings and final pixels; less work per change, and fixes for what 
   view of its own, e.g. `opacity: 0 ↔ 1`, and moves its children to another parent in the transaction
   that also changes the text. The change is therefore handled after the transaction
   (`applyMountedTexts`), not in `finalizeUpdates:`, where the view could be out of the window or not
-  placed yet. `JBNeighbourGlide` converts the old frame to the new parent (`getOldParentOrigin`). Android
-  compares places in the scroll content, so it needs neither.
+  placed yet. `JBNeighbourGlide` converts the old frame to the new parent (`getOldParentOrigin`), with
+  both parents where they were before: a box that was there already may become the parent and move in the
+  same transaction. RN's update has the old frame; only its remove and insert have the right parents.
+  Android compares places in the scroll content, so it needs neither. Known: a wrapper that goes away
+  while it still glides takes the rest of its glide with it.
 - **Neighbours inside a box that moves too (iOS).** In RTL a resized box moves its left edge, and its
   children's frames are measured from there: a sibling that stayed in place looked moved, and one that
-  moved looked still. `JBNeighbourGlide` adds the moves of the ancestors (`offsetOf`). Android's
+  moved looked still. `JBNeighbourGlide` adds the moves of all ancestors up to the scroll view
+  (`offsetOf`), like a text's own anchor, also when one in between kept its frame. Android's
   `NeighbourGlide` still compares frames in the parent.
 - **Direction marks** (both platforms) go with the next character. Apps need them on Android to keep
   `.80` in order in RTL, and they counted as a position: the wave ran one step late.

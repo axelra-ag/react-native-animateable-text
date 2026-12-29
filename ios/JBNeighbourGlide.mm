@@ -103,34 +103,38 @@ std::string stringOf(const ShadowView &view)
   return state ? state->getData().attributedString.getString() : "";
 }
 
-/// Where a view was taken out of, or put into, in a transaction.
-struct Placement {
-  Tag parent;
-  const ShadowView *view;
+/// Where a view was before, or is after, a transaction.
+struct Place {
+  Tag parent = 0;
+  const ShadowView *view = nullptr;
 };
-using Placements = std::unordered_map<Tag, Placement>;
+using Places = std::unordered_map<Tag, Place>;
 
 /// RN gives views another parent when one in between appears or goes away (view flattening), e.g.
-/// with its opacity. This is where the old parent of `tag` was in the new one; false if they have
-/// nothing in common.
-bool getOldParentOrigin(Tag tag, const Placements &removed, const Placements &inserted, facebook::react::Point &origin)
+/// with its opacity. This is where `oldParent` was in `newParent` before the transaction; false if
+/// they have nothing in common. A parent that is new counts as if it was already in its place.
+bool getOldParentOrigin(
+    Tag oldParent, Tag newParent, const Places &before, const Places &after, facebook::react::Point &origin)
 {
-  std::unordered_map<Tag, facebook::react::Point> oldAncestors;
+  std::unordered_map<Tag, facebook::react::Point> originIn;
   facebook::react::Point offset{};
-  for (auto it = removed.find(tag); it != removed.end(); it = removed.find(it->second.parent)) {
-    if (it->first != tag) offset += it->second.view->layoutMetrics.frame.origin;
-    if (!oldAncestors.try_emplace(it->second.parent, offset).second) break;
+  for (Tag tag = oldParent; originIn.try_emplace(tag, offset).second;) {
+    auto place = before.find(tag);
+    if (place == before.end()) break;
+    offset += place->second.view->layoutMetrics.frame.origin;
+    tag = place->second.parent;
   }
   offset = {};
-  std::unordered_set<Tag> seen;
-  for (auto it = inserted.find(tag); it != inserted.end(); it = inserted.find(it->second.parent)) {
-    if (it->first != tag) offset += it->second.view->layoutMetrics.frame.origin;
-    auto common = oldAncestors.find(it->second.parent);
-    if (common != oldAncestors.end()) {
+  Tag tag = newParent;
+  for (size_t i = 0; i <= before.size() + after.size(); i++) {
+    if (auto common = originIn.find(tag); common != originIn.end()) {
       origin = {common->second.x - offset.x, common->second.y - offset.y};
       return true;
     }
-    if (!seen.insert(it->second.parent).second) break;
+    auto place = before.find(tag);
+    if (place == before.end() && (place = after.find(tag)) == after.end()) break;
+    offset += place->second.view->layoutMetrics.frame.origin;
+    tag = place->second.parent;
   }
   return false;
 }
@@ -151,40 +155,41 @@ Move moveBetween(const ShadowView &from, const ShadowView &to, facebook::react::
   return move;
 }
 
+/// Also has views that are new or got another parent and didn't move in it: what they're in may have.
 std::unordered_map<Tag, Move> movesIn(const MountingTransaction &transaction)
 {
-  std::unordered_map<Tag, Move> moves;
-  Placements removed, inserted;
-  for (const auto &mutation : transaction.getMutations()) {
-    if (mutation.type == ShadowViewMutation::Remove) {
-      removed.try_emplace(mutation.oldChildShadowView.tag, Placement{mutation.parentTag, &mutation.oldChildShadowView});
-    } else if (mutation.type == ShadowViewMutation::Insert) {
-      inserted.try_emplace(mutation.newChildShadowView.tag, Placement{mutation.parentTag, &mutation.newChildShadowView});
-    }
-  }
-  auto add = [&](const ShadowView &from, const ShadowView &to) {
-    facebook::react::Point oldParentOrigin{};
-    auto oldPlace = removed.find(to.tag);
-    auto newPlace = inserted.find(to.tag);
-    if (oldPlace != removed.end() && newPlace != inserted.end() && oldPlace->second.parent != newPlace->second.parent &&
-        !getOldParentOrigin(to.tag, removed, inserted, oldParentOrigin)) {
-      return;
-    }
-    Move move = moveBetween(from, to, oldParentOrigin);
-    if (std::fabs(move.x()) < 0.01 && move.width() == 0) return;
-    moves.try_emplace(to.tag, move);
-  };
-  std::unordered_set<Tag> updated;
+  Places before, after;
   for (const auto &mutation : transaction.getMutations()) {
     if (mutation.type != ShadowViewMutation::Update) continue;
-    updated.insert(mutation.newChildShadowView.tag);
-    add(mutation.oldChildShadowView, mutation.newChildShadowView);
+    before.try_emplace(mutation.oldChildShadowView.tag, Place{mutation.parentTag, &mutation.oldChildShadowView});
+    after.try_emplace(mutation.newChildShadowView.tag, Place{mutation.parentTag, &mutation.newChildShadowView});
   }
-  // Another parent, but the same frame in it: RN sends no update.
-  for (const auto &[tag, place] : inserted) {
-    if (updated.count(tag)) continue;
-    auto oldPlace = removed.find(tag);
-    if (oldPlace != removed.end() && oldPlace->second.parent != place.parent) add(*oldPlace->second.view, *place.view);
+  // A view that gets another parent has an update too: only that has its old frame, and only these
+  // have the right parents.
+  for (const auto &mutation : transaction.getMutations()) {
+    if (mutation.type == ShadowViewMutation::Remove) {
+      auto [place, _] = before.try_emplace(mutation.oldChildShadowView.tag, Place{0, &mutation.oldChildShadowView});
+      place->second.parent = mutation.parentTag;
+    } else if (mutation.type == ShadowViewMutation::Insert) {
+      after.insert_or_assign(mutation.newChildShadowView.tag, Place{mutation.parentTag, &mutation.newChildShadowView});
+    }
+  }
+  std::unordered_map<Tag, Move> moves;
+  for (const auto &[tag, place] : after) {
+    auto oldPlace = before.find(tag);
+    if (oldPlace == before.end()) {
+      moves.try_emplace(tag);
+      continue;
+    }
+    BOOL hasSameParent = oldPlace->second.parent == place.parent;
+    facebook::react::Point oldParentOrigin{};
+    if (!hasSameParent &&
+        !getOldParentOrigin(oldPlace->second.parent, place.parent, before, after, oldParentOrigin)) {
+      continue;
+    }
+    Move move = moveBetween(*oldPlace->second.view, *place.view, oldParentOrigin);
+    if (hasSameParent && std::fabs(move.x()) < 0.01 && move.width() == 0) continue;
+    moves.try_emplace(tag, move);
   }
   return moves;
 }
@@ -366,16 +371,13 @@ class Glide {
     return view.tag != 0 && it != moves_.end() ? &it->second : nullptr;
   }
 
-  /// How far `view` and the ancestors that changed with it moved together. E.g. a box pinned at its
-  /// right edge: resizing moves its left edge, which its children's frames are measured from.
+  /// How far `view` moved on screen (in its scroll view), like a text's own move. E.g. a box pinned at
+  /// its right edge: resizing moves its left edge, which its children's frames are measured from.
   CGFloat offsetOf(UIView *view) const
   {
     CGFloat offset = 0;
     for (; view && ![view isKindOfClass:UIScrollView.class]; view = view.superview) {
-      if (view.tag == 0) continue;
-      const Move *move = moveOf(view);
-      if (!move) break;
-      offset += move->x();
+      if (const Move *move = moveOf(view)) offset += move->x();
     }
     return std::fabs(offset) < 0.01 ? 0 : offset;
   }
