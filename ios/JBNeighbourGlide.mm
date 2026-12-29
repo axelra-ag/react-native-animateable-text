@@ -174,11 +174,15 @@ std::unordered_map<Tag, Move> movesIn(const MountingTransaction &transaction)
     if (std::fabs(move.x()) < 0.01 && move.width() == 0) return;
     moves.try_emplace(to.tag, move);
   };
+  std::unordered_set<Tag> updated;
   for (const auto &mutation : transaction.getMutations()) {
-    if (mutation.type == ShadowViewMutation::Update) add(mutation.oldChildShadowView, mutation.newChildShadowView);
+    if (mutation.type != ShadowViewMutation::Update) continue;
+    updated.insert(mutation.newChildShadowView.tag);
+    add(mutation.oldChildShadowView, mutation.newChildShadowView);
   }
   // Another parent, but the same frame in it: RN sends no update.
   for (const auto &[tag, place] : inserted) {
+    if (updated.count(tag)) continue;
     auto oldPlace = removed.find(tag);
     if (oldPlace != removed.end() && oldPlace->second.parent != place.parent) add(*oldPlace->second.view, *place.view);
   }
