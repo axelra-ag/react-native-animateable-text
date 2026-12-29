@@ -988,8 +988,8 @@ the view's origin in the nearest scroll container's *content*, or in the window 
   `mountingTransactionWillMount:` captures the anchor before the transaction applies any mutation
   (ancestors' new frames included); `finalizeUpdates:` → `viewOffsetForChange` converts that old
   anchor into the view's current coordinates. Fallback (view not observed before the transaction:
-  just inserted or re-parented, `didMoveToSuperview` clears the capture; or a different
-  reference): the frame-in-parent delta, as before.
+  just inserted; or a different reference): the frame-in-parent delta, as before. A re-parented
+  view keeps its capture, see "View flattening" below.
 - **Android**: `measureAnchor()` sums `left`/`top` + `translationX`/`Y` up the parents, minus the
   `scrollX`/`Y` of the ancestors in between, until the parent is a `ScrollView` /
   `HorizontalScrollView` / `androidx.core.view.ScrollingView` (RN's scroll views, NestedScrollView,
@@ -1209,6 +1209,12 @@ Same curves, timings and final pixels; less work per change, and fixes for what 
 - **Also:** `overflow: 'hidden'` clips a transition; a text that moves to another parent carries its
   transition on; a recycled view starts with default options; a `transitionKey` counts as used only by
   a real text change.
+- **View flattening (iOS).** RN drops a wrapper that only does layout and brings it back when it needs a
+  view of its own, e.g. `opacity: 0 ↔ 1`, and moves its children to another parent in the transaction
+  that also changes the text. The change is therefore handled after the transaction
+  (`applyMountedTexts`), not in `finalizeUpdates:`, where the view could be out of the window or not
+  placed yet. `JBNeighbourGlide` converts the old frame to the new parent (`getOldParentOrigin`). Android
+  compares places in the scroll content, so it needs neither.
 - **Direction marks** (both platforms) go with the next character. Apps need them on Android to keep
   `.80` in order in RTL, and they counted as a position: the wave ran one step late.
 
