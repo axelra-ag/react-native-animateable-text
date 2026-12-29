@@ -39,12 +39,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Before a mount transaction that changes the text applies anything (mountingTransactionWillMount:).
 - (void)captureBeforeMount;
-/// The capture means nothing any more: the transaction is done, or the view was moved to another
-/// superview or window.
+/// The capture means nothing any more: the transaction is done, or the view is recycled.
 - (void)discardCapture;
 /// How far the view's origin before this mount transaction is from its origin now, in the view's
-/// coordinates. NO when there is no usable capture (the view was just inserted or re-parented, or
-/// it is in another scroll view or window now).
+/// coordinates, also when RN moved it to another parent. NO when there is no usable capture (the
+/// view was just inserted, or it is in another scroll view or window now).
 - (BOOL)getOffsetSinceCapture:(CGPoint *)offset;
 
 /// `animator`'s leaving segments are placed for where the view is now; while it runs, `follow`

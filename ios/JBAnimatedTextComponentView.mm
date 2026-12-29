@@ -115,6 +115,13 @@ NSHashTable<JBAnimatedTextComponentView *> *heldTexts()
   static NSHashTable *texts = [NSHashTable weakObjectsHashTable];
   return texts;
 }
+
+// Texts whose change waits until the running mount transaction has applied everything.
+NSHashTable<JBAnimatedTextComponentView *> *mountingTexts()
+{
+  static NSHashTable *texts = [NSHashTable weakObjectsHashTable];
+  return texts;
+}
 constexpr CFTimeInterval kFrame = 1 / 60.0;
 } // namespace
 
@@ -142,6 +149,9 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
   JBTextAnchor *_anchor;
   // Before the mount transaction that changes the text.
   BOOL _wasOnScreen;
+  // In that transaction. RN may take the view (or an ancestor) out and put it in another parent on
+  // the way (view flattening), so the change is handled once everything is in place.
+  BOOL _isMountingText;
   // Settings of the change being started, and of the transition on screen.
   JBTransitionOptions _changeOptions;
   JBTransitionOptions _runningOptions;
@@ -200,6 +210,12 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
 - (void)finalizeUpdates:(RNComponentViewUpdateMask)updateMask
 {
   [super finalizeUpdates:updateMask];
+  if (_isMountingText) return;
+  [self applyUpdates:updateMask];
+}
+
+- (void)applyUpdates:(RNComponentViewUpdateMask)updateMask
+{
   if (_state && (updateMask & (RNComponentViewUpdateMaskState | RNComponentViewUpdateMaskProps))) {
     [self textMayHaveChanged];
   }
@@ -212,17 +228,9 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
 - (void)didMoveToWindow
 {
   [super didMoveToWindow];
-  [_anchor discardCapture];
   if (_isRevealPending && self.window) {
     [self startReveal];
   }
-}
-
-- (void)didMoveToSuperview
-{
-  [super didMoveToSuperview];
-  // Re-parented (or removed) mid-transaction: the anchor captured before it means nothing now.
-  [_anchor discardCapture];
 }
 
 - (void)mountingTransactionWillMount:(const MountingTransaction &)transaction
@@ -233,12 +241,26 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
     if (!_anchor) _anchor = [[JBTextAnchor alloc] initWithView:self];
     [_anchor captureBeforeMount];
     _wasOnScreen = [JBTextAnchor isRect:self.bounds onScreenInView:self];
+    _isMountingText = YES;
+    [mountingTexts() addObject:self];
   }
+}
+
+// All of them before any neighbour glides: a neighbour may follow any of the texts.
++ (void)applyMountedTexts
+{
+  for (JBAnimatedTextComponentView *text in mountingTexts().allObjects) {
+    if (!text->_isMountingText) continue;
+    text->_isMountingText = NO;
+    [text applyUpdates:RNComponentViewUpdateMaskAll];
+  }
+  [mountingTexts() removeAllObjects];
 }
 
 - (void)mountingTransactionDidMount:(const MountingTransaction &)transaction
                withSurfaceTelemetry:(const SurfaceTelemetry &)surfaceTelemetry
 {
+  [JBAnimatedTextComponentView applyMountedTexts];
   [JBNeighbourGlide didMount:transaction];
   [_anchor discardCapture];
   _wasOnScreen = NO;
@@ -253,6 +275,8 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
 - (void)prepareForRecycle
 {
   [self cancelTransition];
+  [_anchor discardCapture];
+  _isMountingText = NO;
   _hasRevealed = NO;
   _isRevealPending = NO;
   _keyAtLastTextChange = nil;
@@ -384,8 +408,8 @@ constexpr CFTimeInterval kFrame = 1 / 60.0;
   if ([_anchor getOffsetSinceCapture:&offset]) {
     return offset;
   }
-  // Not observed before this transaction (just inserted or re-parented): only the view's own
-  // move in its parent is known.
+  // Not observed before this change (just inserted), or in another scroll view now: only the view's
+  // own move in its parent is known.
   return CGPointMake(_committed.layoutMetrics.frame.origin.x - _layoutMetrics.frame.origin.x,
                      _committed.layoutMetrics.frame.origin.y - _layoutMetrics.frame.origin.y);
 }

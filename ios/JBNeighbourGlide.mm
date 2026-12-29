@@ -86,9 +86,43 @@ std::string stringOf(const ShadowView &view)
   return state ? state->getData().attributedString.getString() : "";
 }
 
-Move moveBetween(const ShadowView &from, const ShadowView &to)
+/// Where a view was taken out of, or put into, in a transaction.
+struct Placement {
+  Tag parent;
+  const ShadowView *view;
+};
+using Placements = std::unordered_map<Tag, Placement>;
+
+/// RN gives views another parent when one in between appears or goes away (view flattening), e.g.
+/// with its opacity. This is where the old parent of `tag` was in the new one; false if they have
+/// nothing in common.
+bool getOldParentOrigin(Tag tag, const Placements &removed, const Placements &inserted, facebook::react::Point &origin)
+{
+  std::unordered_map<Tag, facebook::react::Point> oldAncestors;
+  facebook::react::Point offset{};
+  for (auto it = removed.find(tag); it != removed.end(); it = removed.find(it->second.parent)) {
+    if (it->first != tag) offset += it->second.view->layoutMetrics.frame.origin;
+    if (!oldAncestors.try_emplace(it->second.parent, offset).second) break;
+  }
+  offset = {};
+  std::unordered_set<Tag> seen;
+  for (auto it = inserted.find(tag); it != inserted.end(); it = inserted.find(it->second.parent)) {
+    if (it->first != tag) offset += it->second.view->layoutMetrics.frame.origin;
+    auto common = oldAncestors.find(it->second.parent);
+    if (common != oldAncestors.end()) {
+      origin = {common->second.x - offset.x, common->second.y - offset.y};
+      return true;
+    }
+    if (!seen.insert(it->second.parent).second) break;
+  }
+  return false;
+}
+
+/// `oldParentOrigin`: where the old parent was in the new one (zero: the same parent).
+Move moveBetween(const ShadowView &from, const ShadowView &to, facebook::react::Point oldParentOrigin)
 {
   Move move{from.layoutMetrics, to.layoutMetrics, 0, NO};
+  move.from.frame.origin += oldParentOrigin;
   if (!isText(to)) return move;
   CGFloat width = move.width();
   move.isNewText = from.layoutMetrics.frame.size.height != to.layoutMetrics.frame.size.height ||
@@ -107,12 +141,33 @@ Move moveBetween(const ShadowView &from, const ShadowView &to)
 std::unordered_map<Tag, Move> movesIn(const MountingTransaction &transaction)
 {
   std::unordered_map<Tag, Move> moves;
+  Placements removed, inserted;
   for (const auto &mutation : transaction.getMutations()) {
-    if (mutation.type != ShadowViewMutation::Update) continue;
-    const auto &from = mutation.oldChildShadowView.layoutMetrics;
-    const auto &to = mutation.newChildShadowView.layoutMetrics;
-    if (from.frame.origin.x == to.frame.origin.x && from.frame.size.width == to.frame.size.width) continue;
-    moves.try_emplace(mutation.newChildShadowView.tag, moveBetween(mutation.oldChildShadowView, mutation.newChildShadowView));
+    if (mutation.type == ShadowViewMutation::Remove) {
+      removed.try_emplace(mutation.oldChildShadowView.tag, Placement{mutation.parentTag, &mutation.oldChildShadowView});
+    } else if (mutation.type == ShadowViewMutation::Insert) {
+      inserted.try_emplace(mutation.newChildShadowView.tag, Placement{mutation.parentTag, &mutation.newChildShadowView});
+    }
+  }
+  auto add = [&](const ShadowView &from, const ShadowView &to) {
+    facebook::react::Point oldParentOrigin{};
+    auto oldPlace = removed.find(to.tag);
+    auto newPlace = inserted.find(to.tag);
+    if (oldPlace != removed.end() && newPlace != inserted.end() && oldPlace->second.parent != newPlace->second.parent &&
+        !getOldParentOrigin(to.tag, removed, inserted, oldParentOrigin)) {
+      return;
+    }
+    Move move = moveBetween(from, to, oldParentOrigin);
+    if (std::fabs(move.x()) < 0.01 && move.width() == 0) return;
+    moves.try_emplace(to.tag, move);
+  };
+  for (const auto &mutation : transaction.getMutations()) {
+    if (mutation.type == ShadowViewMutation::Update) add(mutation.oldChildShadowView, mutation.newChildShadowView);
+  }
+  // Another parent, but the same frame in it: RN sends no update.
+  for (const auto &[tag, place] : inserted) {
+    auto oldPlace = removed.find(tag);
+    if (oldPlace != removed.end() && oldPlace->second.parent != place.parent) add(*oldPlace->second.view, *place.view);
   }
   return moves;
 }
