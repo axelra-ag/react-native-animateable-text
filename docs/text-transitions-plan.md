@@ -1215,6 +1215,10 @@ Same curves, timings and final pixels; less work per change, and fixes for what 
   (`applyMountedTexts`), not in `finalizeUpdates:`, where the view could be out of the window or not
   placed yet. `JBNeighbourGlide` converts the old frame to the new parent (`getOldParentOrigin`). Android
   compares places in the scroll content, so it needs neither.
+- **Neighbours inside a box that moves too (iOS).** In RTL a resized box moves its left edge, and its
+  children's frames are measured from there: a sibling that stayed in place looked moved, and one that
+  moved looked still. `JBNeighbourGlide` adds the moves of the ancestors (`offsetOf`). Android's
+  `NeighbourGlide` still compares frames in the parent.
 - **Direction marks** (both platforms) go with the next character. Apps need them on Android to keep
   `.80` in order in RTL, and they counted as a position: the wave ran one step late.
 

@@ -44,6 +44,23 @@ struct Move {
 
   CGFloat x() const { return from.frame.origin.x - to.frame.origin.x; }
   CGFloat width() const { return from.frame.size.width - to.frame.size.width; }
+
+  /// A text's width is its own: what its layout pinned (an edge or the centre) is what moved least.
+  void pinNewText()
+  {
+    contentOffset = std::min({CGFloat(0), width() / 2, width()}, [&](CGFloat a, CGFloat b) {
+      return std::fabs(x() + a) < std::fabs(x() + b);
+    });
+  }
+
+  /// The same move seen from outside a parent that moved by `offset` too.
+  Move shiftedBy(CGFloat offset) const
+  {
+    Move move = *this;
+    move.from.frame.origin.x += offset;
+    if (isNewText) move.pinNewText();
+    return move;
+  }
 };
 
 /// One property of a layer to slide back from `offset`, in step with a text.
@@ -124,16 +141,12 @@ Move moveBetween(const ShadowView &from, const ShadowView &to, facebook::react::
   Move move{from.layoutMetrics, to.layoutMetrics, 0, NO};
   move.from.frame.origin += oldParentOrigin;
   if (!isText(to)) return move;
-  CGFloat width = move.width();
   move.isNewText = from.layoutMetrics.frame.size.height != to.layoutMetrics.frame.size.height ||
       (from.state != to.state && stringOf(from) != stringOf(to));
   if (move.isNewText) {
-    // Its width is its own: what its layout pinned (an edge or the centre) is what moved least.
-    move.contentOffset = std::min({CGFloat(0), width / 2, width}, [&](CGFloat a, CGFloat b) {
-      return std::fabs(move.x() + a) < std::fabs(move.x() + b);
-    });
+    move.pinNewText();
   } else {
-    move.contentOffset = width * contentAnchorOf(to);
+    move.contentOffset = move.width() * contentAnchorOf(to);
   }
   return move;
 }
@@ -270,28 +283,30 @@ class Glide {
     UIView *view = text;
     for (UIView *parent = view.superview; parent; view = parent, parent = parent.superview) {
       CGRect rect = [text convertRect:text.bounds toView:parent];
+      CGFloat parentOffset = offsetOf(parent);
       for (UIView *sibling in parent.subviews) {
         // A view around another animated text: that text places its own glyphs.
         if (sibling == view || ancestors_.count((__bridge const void *)sibling)) continue;
-        const Move *move = moveOf(sibling);
-        if (!move) continue;
+        const Move *ownMove = moveOf(sibling);
+        if (!ownMove && (parentOffset == 0 || sibling.tag == 0)) continue;
+        Move move = (ownMove ? *ownMove : Move{}).shiftedBy(parentOffset);
         CGRect frame = sibling.frame;
         BOOL isInRow = CGRectGetMinY(frame) < CGRectGetMaxY(rect) && CGRectGetMinY(rect) < CGRectGetMaxY(frame);
         // RN lifts the children of a plain box next to it: then the box is around the text.
         BOOL isAround = CGRectGetMinX(frame) <= CGRectGetMinX(rect) && CGRectGetMaxX(frame) >= CGRectGetMaxX(rect);
         CGFloat distance = isAround
-            ? distanceToMovingEdge(frame, *move, rect)
+            ? distanceToMovingEdge(frame, move, rect)
             : MAX(CGRectGetMinX(frame) - CGRectGetMaxX(rect), CGRectGetMinX(rect) - CGRectGetMaxX(frame));
         BOOL isAfter = CGRectGetMidX(frame) > CGRectGetMidX(rect);
-        BOOL closesIn = isAround ? move->width() > 0 : (isAfter ? move->x() > 0 : move->x() + move->width() < 0);
+        BOOL closesIn = isAround ? move.width() > 0 : (isAfter ? move.x() > 0 : move.x() + move.width() < 0);
         claim(sibling, {&registration, move, NO, isInRow, distance, closesIn});
       }
       if ([parent isKindOfClass:UIScrollView.class]) return;
       // Views without a tag (RN's inner containers) have no frame of their own in the mutations.
       if (parent.tag == 0) continue;
-      const Move *move = moveOf(parent);
-      if (!move) return;
-      claim(parent, {&registration, move, YES, YES, distanceToMovingEdge(parent.bounds, *move, rect), move->width() > 0});
+      if (!moveOf(parent)) return;
+      Move move = moveOf(parent)->shiftedBy(offsetOf(parent.superview));
+      claim(parent, {&registration, move, YES, YES, distanceToMovingEdge(parent.bounds, move, rect), move.width() > 0});
     }
   }
 
@@ -301,7 +316,7 @@ class Glide {
       if (!claim.by->glides) continue;
       UIView *view = (__bridge UIView *)key;
       // E.g. a row further down the list, next to a text that swapped at once.
-      if (!isOnScreen(view, *claim.move)) {
+      if (!isOnScreen(view, claim.move)) {
         stopGlides(view);
         continue;
       }
@@ -309,9 +324,9 @@ class Glide {
       if (claim.closesIn) with_.wait += with_.animator.lastStaggerSpread;
       if (claim.isAncestor) {
         // Counter-moving the bounds' origin keeps its content where the final layout puts it.
-        if (drawsBox(view)) resizeBox(view.layer, *claim.move, claim.move->x());
+        if (drawsBox(view)) resizeBox(view.layer, claim.move, claim.move.x());
       } else {
-        slide(view, *claim.move);
+        slide(view, claim.move);
       }
     }
   }
@@ -319,7 +334,8 @@ class Glide {
  private:
   struct Claim {
     const Registration *by;
-    const Move *move;
+    /// On screen: with the moves of the ancestors, whose content stays where the final layout puts it.
+    Move move;
     BOOL isAncestor;
     BOOL isInRow;
     CGFloat distance;
@@ -344,6 +360,20 @@ class Glide {
   {
     auto it = moves_.find((Tag)view.tag);
     return view.tag != 0 && it != moves_.end() ? &it->second : nullptr;
+  }
+
+  /// How far `view` and the ancestors that changed with it moved together. E.g. a box pinned at its
+  /// right edge: resizing moves its left edge, which its children's frames are measured from.
+  CGFloat offsetOf(UIView *view) const
+  {
+    CGFloat offset = 0;
+    for (; view && ![view isKindOfClass:UIScrollView.class]; view = view.superview) {
+      if (view.tag == 0) continue;
+      const Move *move = moveOf(view);
+      if (!move) break;
+      offset += move->x();
+    }
+    return std::fabs(offset) < 0.01 ? 0 : offset;
   }
 
   static CGFloat distanceToMovingEdge(CGRect box, const Move &move, CGRect text)
